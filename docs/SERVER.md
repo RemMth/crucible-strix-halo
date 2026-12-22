@@ -106,6 +106,11 @@ A ready server returns HTTP 200 with `status: "ok"`, `sampling_defaults` and the
 The load counts are snapshots. They exclude HTTP connections that still send or prepare a prompt.
 If the engine stops, the server returns HTTP 503. Memory fitting (`--fit`) can reduce the requested slot count and `--ctx`.
 
+Use `GET /metrics` for Prometheus text exposition of the same load, plus completed-request counters
+(prompt and completion tokens, prefill and decode seconds, draft and lookup proposed/accepted) and, when
+the backend has a paged KV pool, page and segment gauges. The Host rule applies. With an API key, the
+route needs the key. A successful scrape writes no access line.
+
 The start-time check keeps a reserve free: 9,216 MiB by default (8 GiB for the OS, 512 MiB for the engine plans and
 512 MiB for the server). `--memory-reserve-gib N` (1 to 128 GiB, batched server only) sets both the admission reserve
 and the conversation cache host reserve in one option. `--admission-reserve-mib N` (1,024 to 1,048,576, batched server
@@ -451,13 +456,15 @@ Two stderr lines show a turn while it runs. They hold counts only, never token I
   rows prefilled), `total` (prompt rows), `elapsed_s` (from the job's first device command). The continuation job
   of a closed think turn also writes `turn_request_id` (the first job's `request_id`), so a reader can pair it with
   the turn.
-- `crucible_decode`: the draft counters of a speculative turn during decode.
-  Fields: `request_id`, `completion_tokens`, `spec_rounds`, `draft_proposed`, `draft_accepted`, `elapsed_s` (from
-  the first token). All counts are cumulative for the turn.
-  The batch worker writes at most one line a second for each turn, and one more line when the turn ends.
-  The last line has the values of the turn's `crucible_turn` line (`elapsed_s` is its `decode_s`).
-  A turn without speculation writes no `crucible_decode` line. A turn without the engine's step counters
-  (an older engine) writes no `crucible_decode` line. No line comes after the final line.
+- `crucible_decode`: live decode progress. The batch worker writes at most one line a second for each turn,
+  and one more line when the turn ends. No line comes after the final line.
+  A speculative turn whose engine attaches step counters to token events writes draft counters.
+  Fields: `request_id`, `completion_tokens`, `spec_rounds`, `draft_proposed`, `draft_accepted`, `elapsed_s`
+  (from the first token). All counts are cumulative for the turn. The last line has the values of the turn's
+  `crucible_turn` line (`elapsed_s` is its `decode_s`).
+  Every other decoding turn writes progress. Fields: `request_id`, `completion_tokens`, `elapsed_s`, `tok_s`,
+  `active_decoders`. This includes plain decode (`spec` 0) and engines that omit live step counters, such as
+  NemoChonk.
   The two jobs of a closed think turn write their lines with the first job's `request_id`, which is also the
   `request_id` of the `crucible_turn` line. Their counts are cumulative over both jobs, and `completion_tokens` is
   the count that the client sees.

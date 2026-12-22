@@ -37,7 +37,7 @@ pub const LOGGED_PATHS: [&str; 12] = [
     RESPONSES_PATH,
 ];
 /// Dashboards poll these at 1 Hz: a successful response writes no access line. Errors still log.
-pub const QUIET_PATHS: [&str; 1] = ["/v1/crucible/kv-pool"];
+pub const QUIET_PATHS: [&str; 2] = ["/v1/crucible/kv-pool", "/metrics"];
 pub const REFUSED_HOST: &str = crate::hosts::REFUSED;
 
 /// The fixed client texts of the protocol errors (PROTOCOL_ERRORS).
@@ -461,6 +461,10 @@ impl<'s> Handler<'s> {
             body.extend(health_counts(service));
             return self.wire.send_json(200, &Value::Dict(body), &[]);
         }
+        if path == "/metrics" {
+            let body = crate::metrics_prom::render(service.backend.as_ref());
+            return self.wire.send_text(200, &body, "text/plain; version=0.0.4; charset=utf-8");
+        }
         if path != "/v1/models" {
             return Err(ApiError::status("This endpoint is not supported.", 404).into());
         }
@@ -852,10 +856,9 @@ impl<'s> Handler<'s> {
         output.adapted = adapted;
         self.output = Some(output);
         if request.constraint.is_none() {
-            let mut output = self.output.take().unwrap();
-            let r = output.headers(&mut self.wire);
-            self.output = Some(output);
-            r?;
+            // Send the stream headers and the empty assistant role chunk before prefill ends.
+            // Clients then see that generation started while the first token is still in flight.
+            self.with_output(|o, w, _| o.start(w))?;
         }
         *started = request.stream && self.output.as_ref().unwrap().headers_sent;
         self.wire.last_write = monotonic();
@@ -1118,7 +1121,7 @@ impl<'s> Handler<'s> {
             let closed = self.out().closed.clone().or(cap.cloned());
             metrics::request_line(&first, &counts, closed.as_ref(), Some(&cont), Some(event))
         };
-        let decode = metrics::final_decode_line(&line, &first);
+        let decode = metrics::final_decode_or_progress(&line, &first, 0);
         if let Some(decode) = decode {
             // emit_turn: owner["decode_final"] = True on the first job's turn (a new_turn stand-in is not kept).
             if let Some(job) = self.wire.jobs.first().filter(|_| own_turn) {

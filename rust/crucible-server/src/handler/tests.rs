@@ -452,6 +452,20 @@ fn idle_prefill_keeps_only_open_streams_alive() {
 }
 
 #[test]
+fn stream_sends_the_role_chunk_before_the_first_token() {
+    let mut body = json(CHAT_BODY).as_dict().unwrap().clone();
+    body.insert("stream".into(), Value::Bool(true));
+    let trace = run(CHAT, &Value::Dict(body), true, &["Hi"], "qwen4", 2);
+    assert_eq!(trace.status, [200]);
+    let events = trace.events();
+    let first = events.first().expect("a stream event");
+    let delta = first.get("choices").unwrap().as_list().unwrap()[0].get("delta").unwrap();
+    assert_eq!(delta.get("role").and_then(Value::as_str), Some("assistant"));
+    assert_eq!(delta.get("content").and_then(Value::as_str), Some(""));
+}
+
+
+#[test]
 fn busy_buffered_glm_tool_call_keeps_chat_and_responses_alive() {
     let chat = json(
         r#"{"messages":[{"role":"user","content":"Write"}],"max_tokens":8192,"stream":true,
@@ -853,4 +867,90 @@ fn kv_pool_endpoint_enforces_auth_local_host_and_returns_pooled_and_non_pooled_s
     assert_eq!(bad_host.status, [403]);
     // The 1 Hz dashboard poll must not flood the access log.
     assert!(!LOGGED_PATHS.contains(&"/v1/crucible/kv-pool"));
+}
+
+#[test]
+fn metrics_endpoint_returns_prometheus_text_and_enforces_auth() {
+    struct LoadBackend;
+    impl Backend for LoadBackend {
+        fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+            unreachable!()
+        }
+        fn health_load(&self) -> crate::traits::Load {
+            crate::traits::Load { active: 3, queued: 1, sessions: Some(8) }
+        }
+        fn context(&self) -> Value {
+            Value::Int(2048)
+        }
+        fn pending_tokens(&self) -> i64 {
+            64
+        }
+        fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+            crate::metrics_prom::CounterSnapshot {
+                requests: 2,
+                completion_tokens: 11,
+                draft_proposed: 5,
+                ..Default::default()
+            }
+        }
+    }
+    struct StaticKeyGate(&'static str);
+    impl crate::service::KeyGate for StaticKeyGate {
+        fn check(&self, headers: &Headers) -> Result<(), ApiError> {
+            if headers.get("authorization").map(str::trim) == Some(self.0) {
+                Ok(())
+            } else {
+                Err(ApiError::status("unauthorized", 401))
+            }
+        }
+    }
+
+    let get_metrics = |api_key: Option<&'static str>, auth: Option<&str>| -> Trace {
+        let record = Arc::new(Recorder::default());
+        {
+            let script =
+                Arc::new(Script { record: record.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 });
+            let opt = ServiceOptions {
+                model: "nemochonk-nano-95b-a7b-preview".into(),
+                allowed_hosts: Some(vec![("127.0.0.1".into(), None)]),
+                ..ServiceOptions::default()
+            };
+            let gate: Option<Arc<dyn crate::service::KeyGate>> =
+                api_key.map(|k| Arc::new(StaticKeyGate(k)) as Arc<dyn crate::service::KeyGate>);
+            let service = Service::new(Arc::new(LoadBackend), script, opt, gate, None, record.clone());
+            let mut h = vec![("Host".into(), "127.0.0.1:8080".into())];
+            if let Some(a) = auth {
+                h.push(("Authorization".into(), a.into()));
+            }
+            let incoming = Incoming { command: "GET".into(), path: "/metrics".into(), headers: Some(Headers::new(h)) };
+            let wire = Wire {
+                conn: Box::new(MemoryConn { record: record.clone(), body: vec![] }),
+                response_started: false,
+                close_connection: false,
+                last_write: 0.0,
+                jobs: vec![],
+                client_request_id: None,
+                log: record.clone(),
+                canary: false,
+            };
+            Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
+        }
+        Arc::into_inner(record).unwrap().0.into_inner().unwrap()
+    };
+
+    let ok = get_metrics(None, None);
+    assert_eq!(ok.status, [200]);
+    let body = ok.writes.concat();
+    assert!(body.contains("crucible_active_requests 3\n"), "{body}");
+    assert!(body.contains("crucible_queued_requests 1\n"), "{body}");
+    assert!(body.contains("crucible_sessions 8\n"), "{body}");
+    assert!(body.contains("crucible_context_tokens 2048\n"), "{body}");
+    assert!(body.contains("crucible_admission_pending_tokens 64\n"), "{body}");
+    assert!(body.contains("crucible_requests_total 2\n"), "{body}");
+    assert!(body.contains("crucible_completion_tokens_total 11\n"), "{body}");
+    assert!(body.contains("crucible_draft_proposed_total 5\n"), "{body}");
+    let unauth = get_metrics(Some("Bearer secret"), None);
+    assert_eq!(unauth.status, [401]);
+    assert!(!LOGGED_PATHS.contains(&"/metrics"));
+    assert!(QUIET_PATHS.contains(&"/metrics"));
 }
