@@ -10,6 +10,12 @@ Rank 4 (runtime).
   `slot_checkpoint_io.h`.
 - The one trunk layer loop: `layer_loop.h` (`RunTrunk`). The four
   forward passes call it; `tests/test_layer_loops.py` allows no other.
+- The standard-library headers `dflash_tree.h` and `dflash_accept.h` also serve model code.
+  Row zero holds the anchor. Parents precede their children. The layout maps each logical position to a physical row.
+  Use the same map for attention, short convolutions and the commit path.
+  Use `Walk` with the target draw for greedy or keyed sampling. Key by depth, not by row.
+  Use `RejectSample` only with an independent primary draw from the supplied sparse distribution.
+  On rejection, match the residual draw against all children. The next anchor stays outside the committed prefix.
 - Sequence state and request rules: `sequence_state.h`, `retained_prefix.h`,
   `bounds.h`, `prompt.h`, `decode_policy.h`.
 - Small helpers: `dump_io.h` (checked residual dump output), `device_zero.h`
@@ -27,7 +33,9 @@ Rank 4 (runtime).
   `pass_rows.h`.
 - State caches: `conversation_*.h`, `slot_checkpoints.h`,
   `snapshot_bytes.h`, `state_disk.h`, `state_root.h` (where the state folder
-  can be), `kv_page_pool.h`, `kv_spill_budget.h` (unified 64-token paged KV
+  can be), `state_siblings.h` (the lock, the byte count and the removal of
+  the identity folders for both disk stores), `kv_write_ledger.h` (the daily
+  SSD write count of all paged engines on one state folder), `kv_page_pool.h`, `kv_spill_budget.h` (unified 64-token paged KV
   pool, prefix page tree, FIFO admission, and bounded SSD spill budget).
 - `sha256.h`: a leaf. Any module may include it. It includes only the
   standard library.
@@ -44,10 +52,13 @@ Rank 4 (runtime).
   the k-th largest shard maximum. It retains every tie at that threshold.
   The CPU applies the original token order, filters and keyed draw. Overflow
   or an invalid row selects the full logits path.
-- With `SPEC_SPAN=13` and `--lookup 7`, a long match can supply 12
-  proposals in a single CLI request. The engine saves up to eight pending
-  pairs before it warms the MTP cache with the older pairs. Conversation
-  snapshots retain their original layout.
+- A single session verifies up to `SPEC_SPAN` rows (default 16) in one pass.
+  Only prompt copies use rows past eight. The copy depth starts at 7. It rises
+  after each fully accepted copy and falls back to 7 at the first miss.
+  A wide copy that keeps no more than seven tokens delays the next wide copy
+  (`CopySpan` in `spec_span.h`). The engine saves up to eight pending
+  pairs before it warms the MTP cache with the older pairs. CLI conversation
+  runs keep the eight-row limit.
 
 ## Allowed includes
 

@@ -377,15 +377,13 @@ static void TestPhaseRouting(const Inkling2Weights& stock) {
       CHECK((std::memcmp(prefill.data(), baseline.data(), prefill.size() * sizeof(float)) == 0) ==
             (k == stock.geom.top_k));
       const int delimiter = ArgMaxLogits(prefill.data() + prefill.size() - vocab, vocab);
-      const auto open = ParseInkling2BatchCommand(
-          R"({"op":"open","request_id":1,"request":{"ids":[3,5,7],"max_tokens":3,"stop_ids":[],"in_thinking":1,)"
+      const auto open = ParseInkling2ServeRequest(
+          R"({"ids":[3,5,7],"max_tokens":3,"stop_ids":[],"in_thinking":1,)"
           R"("think_end_id":)" + std::to_string(delimiter) + R"(,"think_moe_top_k":)" + std::to_string(k) +
-          R"(,"think_moe_alpha_norm":)" + std::to_string(alpha) + "}}", vocab);
-      CHECK(open.open_req.has_value());
-      if (!open.open_req) continue;
+          R"(,"think_moe_alpha_norm":)" + std::to_string(alpha) + "}", vocab);
       std::vector<float> logits;
       Inkling2HostSession session(stock, 2, 32, &logits);
-      session.Open(1, *open.open_req);
+      session.Open(1, open);
       session.Open(2, ParseInkling2ServeRequest(R"({"ids":[3,5,7],"max_tokens":3,"stop_ids":[]})", vocab));
       auto first = session.Prefill(1, {}, 0, {});
       CHECK(first.front().token == delimiter);
@@ -697,6 +695,7 @@ int main(int argc, char** argv) {
       CHECK(lines[0].find("\"prefill_rows\":128") != std::string::npos);
       CHECK(lines[0].find("\"output_sampling\":1") != std::string::npos);
       CHECK(lines[0].find("\"tool_sampling\":1") != std::string::npos);
+      CHECK(lines[0].find("\"thinking_dry\"") == std::string::npos);
       CHECK(lines[0].find("\"think_moe_top_k_max\":4") != std::string::npos);
       CHECK(lines[0].find("\"slot_contexts\":[32,32]") != std::string::npos);
       CHECK(lines[0].find("\"ping\":true") != std::string::npos);
@@ -1106,7 +1105,7 @@ int main(int argc, char** argv) {
       big_done.draft_proposed = std::numeric_limits<int64_t>::max();
       big_done.draft_accepted = std::numeric_limits<int64_t>::max() - 1;
       big_done.draft_steps = std::numeric_limits<int64_t>::max();
-      const std::string json = crucible::ffi::inkling2::FormatBatchEventJson(big_done, 0);
+      const std::string json = crucible::ffi::FormatPluginEventJson(big_done, big_done.slot_context);
       CHECK(json.size() > 512);
       CHECK(!json.empty() && json.back() == '}');
       CHECK(json.find("\"spec_steps\":9223372036854775807}") != std::string::npos);

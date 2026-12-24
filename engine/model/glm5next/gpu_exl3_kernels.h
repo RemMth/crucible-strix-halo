@@ -1225,24 +1225,6 @@ __global__ void __launch_bounds__(128) Glm5NextExl3PrefillK6Out128W4Kernel(
   Glm5NextStoreFused128<8, HALF_OUT, 4>(acc, svh, bias, dst, out_stride, M, m0, b0, stage);
 }
 
-// Dedicated K=6 4-wave (128-thread) NB=2 RM=4 (64x128 tile, EARLY_A=true burst!) fused Prefill GEMM + WHT128 + svh!
-// Uses MALL-friendly m0-inner grid (ceil(M/64), out_dim/128) so each 393 KiB weight strip hits 100% in 32 MiB MALL
-// across all M-tiles (cuts KDA qkv_proj DRAM weight traffic 32x: 82 GB -> 2.6 GB at 2K!). Bit-exact. SCRATCH=0.
-template <bool HALF_OUT = false>
-__global__ void __launch_bounds__(128) Glm5NextExl3PrefillK6OutKernel(
-    const uint32_t* __restrict__ tiles, const __half* __restrict__ xh_packed,
-    const __half* __restrict__ svh, const float* __restrict__ bias, void* __restrict__ dst,
-    int in_dim, int out_dim, int out_stride, int M) {
-  __shared__ float stage[16 * 128];
-  const int m0 = static_cast<int>(blockIdx.x) * 64;
-  const int b0 = static_cast<int>(blockIdx.y) * 8;
-  if (b0 * 16 >= out_dim || m0 >= M) return;
-  crucible::GemmF8 acc[2 * 4];
-  Glm5NextPrefillWideBody<6, 4, 2, true, true>(tiles, xh_packed, in_dim, out_dim, M, m0, b0,
-                                               reinterpret_cast<uint32_t*>(stage), acc);
-  Glm5NextStoreFused128<4, HALF_OUT, 4>(acc, svh, bias, dst, out_stride, M, m0, b0, stage);
-}
-
 // Each wave computes a 16-column tile. Prefetch both WMMA operands so the dot product
 // does not wait for an activation load issued in the same iteration.
 template <int K, bool Stream = false>
@@ -1397,6 +1379,17 @@ __global__ void __launch_bounds__(256) Glm5NextExl3StagDecodeWmmaK6Kernel(
 #endif
 }
 
+// Output transform of the columns c .. c + 3 of one row: one lane of the 128-point Hadamard, svh and bias.
+__device__ __forceinline__ void Glm5NextCoopOutLane(const float* s, const __half* svh, const float* bias, int c, float* d) {
+  float v[4] = {s[0], s[1], s[2], s[3]};
+  crucible::Wht128(v);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float y = v[i] * crucible::kHadNorm * __half2float(svh[c + i]);
+    d[i] = bias ? y + bias[c + i] : y;
+  }
+}
+
 // Persistent cooperative 8-wave same-column K=6 WMMA decode kernel (M in 5..16, I <= 4096; off under CRUCIBLE_EXACT=1).
 // All 8 waves stream one 16-column slab contiguously via b128, reaching 214-226 GB/s on large matrices and
 // replacing 60-88 GB/s StreamGemv on small-O matrices (shared.gate/up, mla.q_a, mla.kv_a). Grid: min(40, O/128). SCRATCH=0.
@@ -1491,19 +1484,8 @@ __global__ void __launch_bounds__(256) Glm5NextExl3CoopDecodeWmmaK6Kernel(
       __syncthreads();
     }
     const int c0 = g * 128 + lane * 4;
-    for (int r = wave; r < M; r += 8) {
-      float v[4];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) v[i] = stage[r * kPad + lane * 4 + i];
-      crucible::Wht128(v);
-      float* d = dst + static_cast<size_t>(r) * static_cast<size_t>(out_stride) + c0;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        float y = v[i] * crucible::kHadNorm * __half2float(svh[c0 + i]);
-        if (bias) y += bias[c0 + i];
-        d[i] = y;
-      }
-    }
+    for (int r = wave; r < M; r += 8)
+      Glm5NextCoopOutLane(stage + r * kPad + lane * 4, svh, bias, c0, dst + static_cast<size_t>(r) * out_stride + c0);
     __syncthreads();
   }
 #endif
@@ -3723,6 +3705,94 @@ __global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
   }
 }
 
+inline constexpr int kGlm5NextMoeShortDepth = 4;
+
+// A group of few rows gives each weight tile little work, so one tile in flight leaves the GPU idle.
+// This body keeps Depth tiles in flight for each output column. WMMA gets the operands of
+// Glm5NextMoeWindowBody in the same order, so the bits are the same.
+template <int K, int RM, int Depth>
+__device__ __forceinline__ void Glm5NextMoeShortBody(
+    const uint32_t* tiles, const __half* x_packed, int in_dim, int out_dim, int M, int m0, int b0,
+    uint32_t* ws, crucible::GemmF8* keep) {
+  static_assert(RM >= 1 && RM <= 2 && Depth >= 2 && 8 % Depth == 0);
+#if defined(__HIP_DEVICE_COMPILE__)
+  constexpr int NB = 2, T = crucible::TileDwords(K), kWords = (K != 25 && K >= 5) ? 3 : 2;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) >> 5);
+  const int b = b0 + wave * NB;
+  if (b * 16 >= out_dim) return;
+  const int A = __builtin_amdgcn_readfirstlane(in_dim >> 4);
+  const crucible::LaneWindow<K> win(lane);
+  const uint32_t* ut = Glm5NextUniformPtr(tiles);
+  __amdgpu_buffer_rsrc_t rs[NB];
+#pragma unroll
+  for (int n = 0; n < NB; ++n) {
+    rs[n] = crucible::StreamRsrc(ut + static_cast<size_t>(b + n) * static_cast<size_t>(A) * T,
+                                 static_cast<uint32_t>(A * T * 4));
+  }
+  const uint32_t xbytes = static_cast<uint32_t>(static_cast<size_t>(M) * static_cast<size_t>(in_dim) * 2u);
+  const auto xrs = crucible::StreamRsrc(reinterpret_cast<const uint32_t*>(Glm5NextUniformPtr(x_packed)), xbytes);
+  const int astep = M * 32;
+  uint32_t xo[RM], wo[kWords];
+#pragma unroll
+  for (int r = 0; r < RM; ++r) {
+    const int row = m0 + r * 16 + (lane & 15);
+    xo[r] = (row < M) ? static_cast<uint32_t>(row) * 32u : xbytes;
+  }
+#pragma unroll
+  for (int i = 0; i < kWords; ++i) wo[i] = static_cast<uint32_t>((win.d0 + i) % T) * 4u;
+  struct Raw {
+    uint32_t w[NB][3];
+    crucible::GemmH16 a[RM];
+  };
+  Raw ring[Depth];
+  // Grouped inputs are a multiple of 128 wide. Raw-buffer bounds zero the reads past the last tile.
+  auto read = [&](Raw& q, int a) {
+#pragma unroll
+    for (int n = 0; n < NB; ++n) {
+      q.w[n][2] = 0u;
+#pragma unroll
+      for (int i = 0; i < kWords; ++i) q.w[n][i] = __builtin_amdgcn_raw_buffer_load_b32(rs[n], wo[i], a * T * 4, 0);
+    }
+#pragma unroll
+    for (int r = 0; r < RM; ++r) q.a[r] = crucible::GemmAFragment<false>(xrs, xo[r], a, nullptr, 0, astep);
+  };
+#pragma unroll
+  for (int d = 0; d < Depth; ++d) read(ring[d], d);
+  crucible::GemmF8 acc[NB][RM] = {};
+  uint32_t* const lds = ws + (wave * NB) * crucible::kGemmWaveWords;
+  for (int a = 0; a < A; a += Depth) {
+#pragma unroll
+    for (int d = 0; d < Depth; ++d) {
+#pragma unroll
+      for (int n = 0; n < NB; ++n) {
+        __half2 p[4];
+        Glm5NextTileDecodeSched<K>(ring[d].w[n][0], ring[d].w[n][1], ring[d].w[n][2], win.shift, p);
+        crucible::GemmNativeStore(p, lds + n * crucible::kGemmWaveWords, lane);
+      }
+      crucible::GemmWaveSync();
+#pragma unroll
+      for (int n = 0; n < NB; ++n) {
+        const crucible::GemmH16 bf = crucible::GemmStoredFragment(lds + n * crucible::kGemmWaveWords, lane);
+#pragma unroll
+        for (int r = 0; r < RM; ++r) {
+          acc[n][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ring[d].a[r], bf, acc[n][r]);
+        }
+      }
+      __builtin_amdgcn_sched_barrier(0);
+      read(ring[d], a + d + Depth);
+      __builtin_amdgcn_sched_barrier(0);
+      crucible::GemmWaveSync();
+    }
+  }
+#pragma unroll
+  for (int n = 0; n < NB; ++n) {
+#pragma unroll
+    for (int r = 0; r < RM; ++r) keep[n * RM + r] = acc[n][r];
+  }
+#endif
+}
+
 // Low-VGPR RM=1..4 dispatch (<= 64 rows, ~96-112 VGPRs -> 2x+ occupancy on small/medium expert buckets!).
 template <int K>
 __device__ __forceinline__ void Glm5NextMoeHalf4W64Dispatch(
@@ -3733,13 +3803,13 @@ __device__ __forceinline__ void Glm5NextMoeHalf4W64Dispatch(
   switch (live) {
     case 1: {
       crucible::GemmF8 acc[2 * 1];
-      Glm5NextMoeWindowBody<K, 1, 1>(tiles, x_ptr, in_dim, out_dim, M, m0, b0, ws, acc);
+      Glm5NextMoeShortBody<K, 1, kGlm5NextMoeShortDepth>(tiles, x_ptr, in_dim, out_dim, M, m0, b0, ws, acc);
       Glm5NextStoreFused128<1, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0, b0, stage);
       break;
     }
     case 2: {
       crucible::GemmF8 acc[2 * 2];
-      Glm5NextMoeWindowBody<K, 2, 2>(tiles, x_ptr, in_dim, out_dim, M, m0, b0, ws, acc);
+      Glm5NextMoeShortBody<K, 2, kGlm5NextMoeShortDepth>(tiles, x_ptr, in_dim, out_dim, M, m0, b0, ws, acc);
       Glm5NextStoreFused128<2, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0, b0, stage);
       break;
     }
@@ -3760,12 +3830,12 @@ __device__ __forceinline__ void Glm5NextMoeHalf4W64Dispatch(
 
 // Eight waves each keep one 16-column fragment. This leaves space for the next packed
 // activation and two weight windows without changing the WMMA accumulation order.
-template <int K, int RM>
+template <int K, int RM, bool HALF_OUT = true>
 __device__ __forceinline__ void Glm5NextMoePipeline(
-    const uint32_t* tiles, const __half* x, const __half* svh, __half* y,
-    int in_dim, int out_dim, int rows, int m0, int b0, float* stage) {
+    const uint32_t* tiles, const __half* x, const __half* svh, void* y,
+    int in_dim, int out_dim, int rows, int m0, int b0, float* stage, const float* bias = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__)
-  static_assert((crucible::IsHalfK(K) || (K >= 2 && K <= 4)) && RM >= 1 && RM <= 8);
+  static_assert((crucible::IsHalfK(K) || (K >= 2 && K <= 4) || K == 6) && RM >= 1 && RM <= 8);
   static_assert(8 * crucible::kGemmWaveWords <= 16 * 128);
   constexpr int words = crucible::TileDwords(K);
   constexpr bool kNeedW2 = (K != 25 && K >= 5);
@@ -3818,8 +3888,31 @@ __device__ __forceinline__ void Glm5NextMoePipeline(
       crucible::GemmWaveSync();
     }
   }
-  Glm5NextStoreFused128<RM, true, 8>(acc, svh, nullptr, y, out_dim, rows, m0, b0, stage);
+  Glm5NextStoreFused128<RM, HALF_OUT, 8>(acc, svh, bias, y, out_dim, rows, m0, b0, stage);
 #endif
+}
+
+// K=6 projection of 16 to 511 rows. The four-wave kernels wait for the activations of each step. The pipeline
+// loads them one step ahead, in the same WMMA order, so the bits are those of Glm5NextExl3PrefillK6Out128W4Kernel.
+// out_stride is the row stride of dst. The grid is (ceil(M / RowSpan), out_dim / 128).
+template <int RowSpan, bool HALF_OUT>
+__global__ void __launch_bounds__(256) Glm5NextExl3PrefillK6PipelineKernel(
+    const uint32_t* __restrict__ tiles, const __half* __restrict__ xh_packed,
+    const __half* __restrict__ svh, const float* __restrict__ bias, void* __restrict__ dst,
+    int in_dim, int out_dim, int out_stride, int M) {
+  static_assert(RowSpan == 64 || RowSpan == 128);
+  __shared__ float stage[16 * 128];
+  const int m0 = static_cast<int>(blockIdx.x) * RowSpan;
+  const int b0 = static_cast<int>(blockIdx.y) * 8;
+  if (b0 * 16 >= out_dim || m0 >= M) return;
+  const int rem = M - m0;
+  auto run = [&]<int RM>() {
+    Glm5NextMoePipeline<6, RM, HALF_OUT>(tiles, xh_packed, svh, dst, in_dim, out_stride, M, m0, b0, stage, bias);
+  };
+  if (rem <= 16) run.template operator()<1>();
+  else if (rem <= 32) run.template operator()<2>();
+  else if (rem <= 64 || RowSpan == 64) run.template operator()<4>();
+  else if constexpr (RowSpan == 128) run.template operator()<8>();
 }
 
 template <int K>
@@ -4146,6 +4239,10 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedCombineKernel(
   dst[3] = acc.w;
 }
 
+inline constexpr int kGlm5NextWideRows = 32;  // gpu_wide_rows.h
+template <bool Stream>
+void LaunchGlm5NextPackedRowsK6(const Glm5NextLinearRef&, const __half* xh_packed, float* dst, int out_stride, int rows, hipStream_t);
+
 // ---------------------------------------------------------------------------
 // 4. Unified zero-sync EXL3 / dense host launcher (WMMA prefill + direct GEMV)
 // ---------------------------------------------------------------------------
@@ -4246,7 +4343,8 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
     // MALL-resident 16 MiB strip FP16 WMMA prefill for ALL K=6 large prefill matrices (chunk >= 512, bias == nullptr):
     // Decodes each strip (<= 16 MiB FP16 < 32 MiB MALL!) ONCE via GemmDecodeCopyKernel<6, false> and immediately consumes
     // from MALL via HalfGemmOutKernel<1> (or Glm5NextHalfGemmOutF16Kernel when dst_is_f16). Zero DRAM copy spill!
-    // Falls back to Glm5NextExl3PrefillK6Out128W4Kernel / K6OutKernel for 16 <= chunk < 512, biased matrices, or FP16 tails.
+    // Shorter chunks run Glm5NextExl3PrefillK6PipelineKernel. Glm5NextExl3PrefillK6Out128W4Kernel runs the longer
+    // chunks of biased matrices.
     const bool f16_io = (src_is_f16 || dst_is_f16);
     if (!exact_decode && (rem >= 16 || f16_io) && sc.exl3_r >= 16 && lin.k == 6 && sc.xh_packed != nullptr) {
       const size_t xhp_elems =
@@ -4319,7 +4417,17 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
                                0, stream, d_lin, d_job, d_items, n_strip_items);
           }
         }
-      } else if (chunk >= 128) {
+      } else if (chunk < 512) {
+        const int span = chunk <= 64 ? 64 : 128;
+        const dim3 grid(static_cast<unsigned>((chunk + span - 1) / span), static_cast<unsigned>(lin.out_dim / 128));
+        auto project = [&]<int RowSpan, bool HalfOut>() {
+          hipLaunchKernelGGL((Glm5NextExl3PrefillK6PipelineKernel<RowSpan, HalfOut>), grid, dim3(256), 0, stream,
+                             lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_chunk_v, lin.in_dim, lin.out_dim,
+                             out_stride, chunk);
+        };
+        if (span == 64) dst_is_f16 ? project.template operator()<64, true>() : project.template operator()<64, false>();
+        else dst_is_f16 ? project.template operator()<128, true>() : project.template operator()<128, false>();
+      } else {
         const dim3 gemm_grid(static_cast<unsigned>((chunk + 127) / 128), static_cast<unsigned>(lin.out_dim / 128));
         if (dst_is_f16) {
           hipLaunchKernelGGL(Glm5NextExl3PrefillK6Out128W4Kernel<true>, gemm_grid, dim3(128), 0, stream,
@@ -4327,17 +4435,6 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
                              out_stride, chunk);
         } else {
           hipLaunchKernelGGL(Glm5NextExl3PrefillK6Out128W4Kernel<false>, gemm_grid, dim3(128), 0, stream,
-                             lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_chunk_v, lin.in_dim, lin.out_dim,
-                             out_stride, chunk);
-        }
-      } else {
-        const dim3 gemm_grid(static_cast<unsigned>((chunk + 63) / 64), static_cast<unsigned>(lin.out_dim / 128));
-        if (dst_is_f16) {
-          hipLaunchKernelGGL(Glm5NextExl3PrefillK6OutKernel<true>, gemm_grid, dim3(128), 0, stream,
-                             lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_chunk_v, lin.in_dim, lin.out_dim,
-                             out_stride, chunk);
-        } else {
-          hipLaunchKernelGGL(Glm5NextExl3PrefillK6OutKernel<false>, gemm_grid, dim3(128), 0, stream,
                              lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_chunk_v, lin.in_dim, lin.out_dim,
                              out_stride, chunk);
         }
@@ -4380,7 +4477,11 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
     // Enforces split_s == pick_split(1) so R=5..16 matches R=1 bit-for-bit while reading weights ONCE!
     const int s1 = pick_split(1);
     if (!is_half && rem >= 5 && sc.done != nullptr && ((a_blocks / s1) & 7) == 0 && max_chunk >= 5) {
-      const int stream_cap = std::min(rem, std::min(16, max_chunk));
+      // One K=6 WMMA pass reads the weights once for up to 32 rows. The other kernels stop at 16 rows.
+      const int wide_cap = std::min({rem, kGlm5NextWideRows, max_chunk});
+      const bool wide = lin.k == 6 && n_out_groups >= 4 && pick_split(wide_cap) == s1 && !crucible::NumericsExact() &&
+                        sc.xh_packed != nullptr && size_t(wide_cap) * size_t(lin.in_dim) <= sc.xh_packed_elems;
+      const int stream_cap = wide ? wide_cap : std::min(wide_cap, 16);
       if (stream_cap >= 5 && pick_split(stream_cap) == s1) {
         const int in_waves = stream_cap * n_in_blocks;
         if ((lin.k == 4 || lin.k == 5 || lin.k == 6) && !crucible::NumericsExact() && sc.xh_packed != nullptr &&
@@ -4392,16 +4493,7 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
           // the final dispatch fits in a single wave tile.
           auto project = [&]<bool Stream>() {
             if (lin.k == 6) {
-              const unsigned wgrid = static_cast<unsigned>(std::min(40, n_out_groups));
-              if (lin.in_dim <= 4096 && (a_blocks & 7) == 0 && a_blocks >= 64) {
-                hipLaunchKernelGGL(Glm5NextExl3CoopDecodeWmmaK6Kernel<Stream>, dim3(wgrid), dim3(256), 0, stream,
-                                   lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
-                                   lin.in_dim, lin.out_dim, out_stride, stream_cap);
-              } else {
-                hipLaunchKernelGGL(Glm5NextExl3StagDecodeWmmaK6Kernel<Stream>, dim3(wgrid), dim3(256), 0, stream,
-                                   lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
-                                   lin.in_dim, lin.out_dim, out_stride, stream_cap);
-              }
+              LaunchGlm5NextPackedRowsK6<Stream>(lin, sc.xh_packed, dst_r, out_stride, stream_cap, stream);
             } else if (lin.k == 5) {
               hipLaunchKernelGGL((Glm5NextExl3DecodeWmmaKernel<5, Stream>), dim3(static_cast<unsigned>(n_out_groups)), dim3(256), 0,
                                  stream, lin.tiles, sc.xh_packed, lin.svh, lin.bias, dst_r,
@@ -4598,3 +4690,4 @@ inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_sr
 }
 
 }  // namespace crucible::glm5next
+#include "gpu_wide_rows.h"

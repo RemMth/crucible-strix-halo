@@ -73,6 +73,8 @@ inline std::string BatchEventLine(const BatchEvent& event) {
     const std::string& reason = event.pause_reason.empty() ? std::string("kv_pool_lifo") : event.pause_reason;
     return ServeText("{\"event\":\"paused\",\"request_id\":%llu,\"slot_generation\":%llu,\"reason\":%s}",
                      id, generation, JsonQuote(reason).c_str());
+  } else if (event.held) {
+    return ServeText("{\"event\":\"held\",\"request_id\":%llu,\"slot_generation\":%llu}", id, generation);
   } else if (event.token) {
     std::string scores;  // only a scoring request adds this field, so other token lines stay byte-identical
     for (size_t i = 0; i < event.logprobs.size(); ++i) {
@@ -115,6 +117,8 @@ struct BatchReadyFields {
   size_t line_bytes = 0;
   std::string model;          // ReadyModelJson()
   bool state_disk = false, ablate_request = false, prefill_batch = false, kv_pool = false;
+  bool append = false;  // a request may pause (pause_at), and its slot takes the append op
+  bool fork = false;    // an open may name a donor (fork_from) whose prompt state it shares
   int prefill_batch_rows = 0;
   std::string loop;           // the loop request fields, or empty
   std::string constraint;     // BatchReadyConstraintField()
@@ -129,11 +133,12 @@ inline std::string BatchReadyLine(const BatchReadyFields& f) {
              : std::string(",\"prefill_batch\":true"))
       : std::string();
   return ServeText("{\"event\":\"ready\",\"context\":%d,\"streams\":%d,\"prefill_rows\":%d,\"slot_contexts\":[%s],"
-                   "\"protocol\":\"batch-v1\",\"prefill_interleave\":true,\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s%s}", f.context, f.streams,
-                   f.prefill_rows, f.slot_contexts.c_str(), f.line_bytes, f.model.c_str(),
+                   "\"protocol\":\"batch-v1\",\"prefill_interleave\":true,\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s%s%s%s}", f.context, f.streams,
+                   f.prefill_rows, f.slot_contexts.c_str(), f.line_bytes, f.append ? "\"append\":true," : "",
+                   f.fork ? "\"fork\":true," : "", f.model.c_str(),
                    f.state_disk ? ",\"state_disk\":true,\"stage_job\":true" : "", f.ablate_request ? ",\"ablate_request\":1" : "",
                    prefill_batch_fields.c_str(),
-                   f.kv_pool ? ",\"kv_pool\":true" : "",
+                   f.kv_pool ? ",\"kv_pool\":true,\"kv_pool_release\":true,\"cache_breakpoints\":true" : "",
                    f.loop.c_str(), f.constraint.c_str(), f.output_sampling.c_str(),
                    f.fit.empty() ? "" : (",\"fit\":" + f.fit).c_str());
 }
@@ -188,9 +193,13 @@ class BatchCommandLoop {
       op = command.op;
       std::vector<BatchEvent> events;
       // W1: a bad tenant field refuses only this open (recoverable, the fixed message). A stage reads nothing.
-      if (command.refusal && op == "open") throw RecoverableOpenError(*command.refusal);
+      if (command.refusal && (op == "open" || op == "append")) throw RecoverableOpenError(*command.refusal);
       if (command.refusal && op == "stage") out_.Line("{\"event\":\"staged\",\"state\":\"none\",\"tokens\":0}");
-      else if (op == "open") events = session_.Open(command.request_id, *command.request, true);
+      else if (op == "open") events = session_.Open(command.request_id, *command.request, true, command.fork);
+      else if (op == "append") {
+        if (command.request) events = session_.Append(command.request_id, *command.request);
+        else session_.ReleaseHold(command.request_id);
+      }
       else if (op == "prefill" && !command.request_ids.empty()) {
         // Each verify pass inside the chunk publishes at once, then marks its end, so tokens reach clients during
         // the chunk. The command's own events follow the last part.
@@ -249,15 +258,21 @@ class BatchCommandLoop {
         session_.TickMaintenance();
       }  // the watchdog's liveness check: batch_end below is the reply
       else if (op == "kv_pool_status") {
+        // A client that polls the status resets the server's idle timer, so an idle server sends no ping. The status
+        // then does the maintenance of the ping. With open requests, their own commands do it (#168).
+        if (session_.Active() == 0) session_.TickMaintenance();
         const std::string status_json = session_.KvPoolStatusJson();
         out_.Line("{\"event\":\"kv_pool\",\"data\":" + status_json + "}");
+      }
+      else if (op == "kv_pool_release") {
+        out_.Line("{\"event\":\"kv_pool_release\",\"data\":" + session_.KvPoolReleaseJson(command.target_segments) + "}");
       }
       else session_.Close(command.request_id);
       for (const auto& event : events) out_.Line(BatchEventLine(event));
       // Decode commands run once per token on the GPU submission thread. Maintenance probes /proc and
       // can contract KV segments, so it runs after the other commands and on the idle ping (#168).
       const bool decode_op = op == "step" || op == "spec_step" || op == "verify_step";
-      if (!decode_op && op != "ping" && op != "kv_pool_status") session_.TickMaintenance();
+      if (!decode_op && op != "ping" && op != "kv_pool_status" && op != "kv_pool_release") session_.TickMaintenance();
     } catch (const FatalError&) {
       // Only inside a C ABI call (runtime/fatal.h): the CLI would have exited here with no more lines. The C layer
       // maps it and ends the loop.

@@ -3,10 +3,10 @@
 The target is [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
 This document specifies the checkpoint and the reference operations.
 The default `gfx1151` path packs projections at load time.
-GDP inputs use Q4. Dense and shared FFNs and routed down projections use Q5.
+GDP inputs use Q4. Dense and shared FFNs use Q5.
 GDP outputs and DSA query, key, value and output projections use Q6.
 Each group of 32 weights shares a signed BF16 scale fitted by least squares.
-The router, index projections and first 65,536 output IDs use `Q8_G64`. The other 196,608 output IDs use Q6 with 32 weights per scale.
+The router, routed down and up projections, index projections and first 65,536 output IDs use `Q8_G64`. The other 196,608 output IDs use Q6 with 32 weights per scale.
 Both modes keep the MXFP4 weight codes. The default path also packs the UE8M0 scales without rounding.
 W1 stores a base exponent and twelve 2-bit differences per word. W2 stores sixteen 2-bit differences from 119.
 A tagged word selects a raw block for outliers or a tag collision. Each projection reads the original exponents.
@@ -140,8 +140,9 @@ When the target selects a leaf, its state replaces the rejected sibling at the s
 The commit takes the latest convolution input from that leaf and the other two from its parent.
 
 With multiple slots, the minimum leads are 2, 3 and 4. A lead below 3 ends the window.
-With six or more active requests, the default path skips MTP. It updates draft keys from committed target states.
-Speculation resumes when the batch shrinks. Exact mode and sessions with multiple slots limit MTP to three steps.
+With multiple slots, default mode keeps MTP-3 through five active requests, then MTP-2 at six or seven
+and MTP-1 at eight. Each of those passes stays inside the 32-row packed cap. Exact mode keeps MTP-3
+through eight active requests. A later, narrower batch can resume a deeper window.
 
 The first 16,384 IDs use a Q4 draft head. Each remaining band of 32 IDs contributes one candidate.
 The draft ranks each band with the previous committed row. It can use coarse scores for this ranking only.
@@ -239,6 +240,10 @@ Because fast decode and prefill use different reductions, follow-up logits can d
 (a 12-turn, 36,545-token check measured flat divergence with no compounding drift vs `CRUCIBLE_EXACT=1`).
 This mode uses a separate spill identity (`|reply=decode`) for packed state.
 
+An append to a held request uses the same rule: it continues from the committed decode state of the slot.
+Exact mode gives the bits of a cold prefill. Default mode can differ slightly from one, as a follow-up turn can.
+The engine reports `append` only when it reuses decode state, so `CRUCIBLE_NEMO_REUSE_REPLY=0` turns it off.
+
 Set `CRUCIBLE_NEMO_REUSE_REPLY=0` at startup to roll back to `FinishTail` prompt-reduction rebase: one slot saves
 the prompt bank in unused workspace, multiple slots allocate separate 32 MiB prompt banks and retain up to 512
 rebased reply tokens at release, and the next turn processes any longer tail as ordinary prefill.
@@ -287,6 +292,28 @@ Run `build/bin/nemochonk_unified_kv_gpu CHECKPOINT --routed-reply` to measure a 
 Run `build/bin/nemochonk_cache_gpu CHECKPOINT` to verify cache continuity and exact-mode parity, and run
 `build/bin/nemochonk_unified_kv_gpu CHECKPOINT --reply-reuse` to check full and partial reply checkpoints past 512 rows.
 
+## Per-phase router bias and route dumps
+
+Set `CRUCIBLE_ROUTER_BIAS=PATH` to load a validated `crucible.router_bias.1` safetensors sidecar (`router_bias_delta`,
+`F32`, shape `[28, 512]`, `57,344` bytes).
+At load time, the engine pre-adds the delta onto each trunk MoE layer's `router_biases` into a separate 57 KB device
+buffer and leaves the base weights untouched.
+During thinking decode and thinking replay, the router selects experts with the pre-added table and leaves the mixture
+weight formula unchanged.
+Prompt prefill, answer decode, tool calls, and the MTP draft layer use the base biases.
+Uniform `top_k=10` passes stay on the stock kernels, and mixed batches select per-row bias pointers inside
+`FusedRoutePlan` and `RoutedPlan`.
+`NemoRoutedTenant`, `SpillIdentityKey`, and `StateDiskSettings` include the sidecar SHA-256 digest so biased thinking KV pages and disk states stay isolated
+from stock and differently biased pages.
+When `CRUCIBLE_ROUTER_BIAS` or `CRUCIBLE_ROUTE_DUMP` is active, `NemoReady` advertises `"router_bias":1` and `"route_dump":1` so `crucible-server` sends thinking-phase boundaries on stock chat requests and preserves `think_moe_start`, `think_moe_end`, and `pause_id` across LIFO pause and resume.
+
+Set `CRUCIBLE_ROUTE_DUMP=FILE` to append self-describing `CRTD` v1 binary routing records per trunk MoE layer.
+Each record stores the layer index, pass flags, per-row `top_k`, phase/routed flags, slot index, token ID, and selected
+expert IDs.
+Speculative verification passes buffer records and write only the committed path after acceptance, excluding rejected drafts, off-path tree siblings, and replay passes.
+Use `tools/route_bias_fit.py` to parse `CRTD` dumps, isolate per-slot turns, exclude high-frequency or high-norm super experts, and emit both
+a candidate bias sidecar and a firing-rate-matched seeded random control sidecar.
+
 ## Tekken and chat
 
 The model card calls the tokenizer n4-v6. The serialized format is Tekken v15.
@@ -310,15 +337,20 @@ Projected vectors replace only `[IMG]` (`10`) embeddings before the three wide-r
 Prefix cache entries and live slot resume track `(offset, end, height, width, sha256_digest)` for each image.
 Follow-up turns reuse cached image KV without running the vision tower again, while distinct same-size images miss cleanly.
 
+In default mode (`CRUCIBLE_EXACT=0`), Pixtral self-attention uses BF16 WMMA for head dimension 128 when an image has at least 64 patches.
+It packs Q, K, and transposed V into recycled buffers inside the existing `528 MiB` vision scratch arena with no extra UMA allocation.
+Scores and online softmax stay in FP32, and unnormalized attention probabilities round to BF16 before the V product.
+`CRUCIBLE_EXACT=1`, other head dimensions, and images with fewer than 64 patches keep the original FP32 `VisionBidirectionalAttnKernel` path.
+
 ## UMA reservation
 
 The payload is 63,283,851,710 bytes. Vision accounts for 3,339,231,232 bytes. The text and draft tensors use 59,944,620,478 bytes before alignment.
-Default mode charges packed trunk and scale bytes (`52,690,170,560` bytes). Exact mode (`CRUCIBLE_EXACT=1`) charges uncompressed BF16 and UE8M0 bytes (`59,944,695,040` bytes).
+Default mode charges packed trunk and scale bytes (`52,712,878,784` bytes). Exact mode (`CRUCIBLE_EXACT=1`) charges uncompressed BF16 and UE8M0 bytes (`59,944,695,040` bytes).
 For one stream with capacity C, reserve these bytes:
 
 | Component | Bytes |
 |---|---:|
-| Text and MTP weights (default packed / `CRUCIBLE_EXACT=1`) | 52,690,170,560 / 59,944,695,040 |
+| Text and MTP weights (default packed / `CRUCIBLE_EXACT=1`) | 52,712,878,784 / 59,944,695,040 |
 | Four pointer arrays for each of 29 expert groups | 475,136 |
 | Eight target KV and index caches | 8 × (512 + 16 + 128 + 4) × C |
 | MTP KV and index | (1024 + 128 + 4) × C |
@@ -333,6 +365,18 @@ For complete 128-row panels, the residual kernel can write the GDP input and the
 The GDP and expert projections use the layout that the residual kernel produced.
 Each GDP head keeps its state in registers. The waves filter, update and gate successive tiles in the same launch.
 
+A short prompt pass has few rows for each weight, so its speed depends on the weight reads in flight. These kernels keep several reads in flight:
+
+| Kernel | Used for |
+|---|---|
+| `brief::FirstW1` | Expert W1 with at most 16 routes |
+| `sparse::PromptW2` | Expert W2 with at most 8 routes. It skips each pair of inputs that is zero in every route |
+| `brief::Dense` | Dense products with at most 64 rows |
+| `trunk::FrontPrefillGdp` | The four GDP projections of a trunk sidecar, in one launch for each 512 rows |
+
+A pass of more than 1,024 rows uses only the wide expert kernels.
+Each kernel applies the operations of the wide kernel in the same order, so the logits have the same bits for every split of a prompt.
+
 For N slots, add these allowances to the base:
 
 - `(N - 1) × (6440 × C bytes + 272 MiB)` for the other caches, live banks, verification states and prior logits.
@@ -342,7 +386,7 @@ For N slots, add these allowances to the base:
 
 At 1,048,576 positions in one slot, the base reservation before shared buffers, suffix index, host cache, and reserve is:
 
-- Default packed (`CRUCIBLE_EXACT=0`): `64,678,793,920` bytes with vision enabled (`60,785,914,560` bytes with `--no-vision`).
+- Default packed (`CRUCIBLE_EXACT=0`): `64,701,502,144` bytes with vision enabled (`60,808,622,784` bytes with `--no-vision`).
 - Exact weights (`CRUCIBLE_EXACT=1`): `71,933,318,400` bytes with vision enabled (`68,040,439,040` bytes with `--no-vision`).
 
 The host cache has one budget for all slots. Admission checks both host and device memory before it allocates the extra slots.
@@ -358,6 +402,7 @@ python3 -m pytest -q tests/nemochonk
 cmake --build build --target nemochonk_gpu_tests crucible_plugin_nemochonk
 python3 tests/nemochonk/test_nemochonk_parity.py > build/nano.bin
 python3 tests/nemochonk/test_vision_parity.py --gpu-fixture | build/bin/nemochonk_vision_gpu
+python3 tests/nemochonk/test_vision_parity.py --gpu-fixture --wmma | build/bin/nemochonk_vision_gpu
 for exact in 0 1; do
   export CRUCIBLE_EXACT=$exact
   build/bin/nemochonk_parity_gpu < build/nano.bin

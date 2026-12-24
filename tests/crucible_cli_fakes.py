@@ -15,6 +15,53 @@ from crucible_cli import host as hostmod  # noqa: E402
 GTT_OK = 133_000_000_000
 
 
+def hub_of(env):
+    """The Hugging Face cache folder that crucible pull uses with this environment."""
+    if env.get("HF_HUB_CACHE"):
+        return Path(env["HF_HUB_CACHE"])
+    if env.get("HF_HOME"):
+        return Path(env["HF_HOME"]) / "hub"
+    return Path(env["HOME"]) / ".cache/huggingface/hub"
+
+
+def make_snapshot(hub, alias, partial=False):
+    """The folder that crucible pull ALIAS makes in HUB, with small files."""
+    from crucible_cli import packs
+    entry = packs.CATALOG_BY_ALIAS[alias]
+    root = Path(hub) / ("models--" + entry.repo.replace("/", "--"))
+    commit = entry.revision if len(entry.revision) == 40 else "c" * 40
+    snap = root / "snapshots" / commit
+    snap.mkdir(parents=True, exist_ok=True)
+    if commit != entry.revision:
+        ref = root / "refs" / entry.revision
+        ref.parent.mkdir(parents=True, exist_ok=True)
+        ref.write_text(commit)
+    if entry.family == "nemochonk":
+        shards = [f"consolidated-{i:05d}-of-00004.safetensors" for i in range(1, 5)]
+        for name in ("params.json", "tekken.json", *shards[:1 if partial else 4]):
+            (snap / name).write_text("{}")
+        (snap / "consolidated.safetensors.index.json").write_text(json.dumps({"weight_map": {n: n for n in shards}}))
+        return snap
+    for name in ("config.json", "tokenizer.json"):
+        (snap / name).write_text("{}")
+    if entry.family == "flashnext":
+        (snap / "ngram_embedding.safetensors").write_text("x")
+    if not partial:
+        (snap / "model-00001-of-00001.safetensors").write_text("x")
+    (snap / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": "model-00001-of-00001.safetensors"}}))
+    return snap
+
+
+def add_engine(repo, *families):
+    """The server and the plugins of a release install (or of tools/build_release_plugins.sh)."""
+    lib = Path(repo) / "build/lib"
+    lib.mkdir(parents=True, exist_ok=True)
+    (Path(repo) / "build/crucible").write_text("#!/bin/sh\n")
+    for family in families:
+        (lib / f"libcrucible_{family}.so").write_text("x")
+
+
 class FakeProc:
     def __init__(self, pid):
         self.pid = pid
@@ -38,6 +85,8 @@ class FakeRunner:
         self.make_output = ""
         self.live = set()
         self.server_dies = False
+        self.pulls = []        # (alias, environment) of each crucible pull
+        self.pull_partial = False  # the snapshot misses a weight file
         self.root_calls = []   # the commands that setup ran as root (without sudo), see run_root
         self.root_sources = []
         self.root_fail = set()  # names of root commands that fail, for example "grub-mkconfig"
@@ -61,6 +110,13 @@ class FakeRunner:
             return hostmod.Result(1 if "pip" in self.fail else 0, "")
         if len(argv) > 1 and argv[1] == "-c":  # the import check in the venv
             return hostmod.Result(0 if (Path(argv[0]).exists() and "pip" not in self.fail) else 1, "")
+        if name == "crucible" and argv[1:2] == ["pull"]:
+            self.pulls.append((argv[2], dict(env or {})))
+            if "download" in self.fail:
+                self.fail.discard("download")  # one failure, then success (a stopped download)
+                return hostmod.Result(1, "network error")
+            snap = make_snapshot(hub_of(env or {}), argv[2], partial=self.pull_partial)
+            return hostmod.Result(0, f"license: see the repository\npulling {argv[2]} ...\n{snap}\n")
         if name == "hf":
             if "download" in self.fail:
                 self.fail.discard("download")  # one failure, then success (a stopped download)
@@ -79,14 +135,21 @@ class FakeRunner:
                 return hostmod.Result(2, self.make_output or "error")
             if self.make_output and "SPLIT=0" not in argv:
                 return hostmod.Result(2, self.make_output)
-            exe = Path(cwd) / "build" / "engine" / "crucible"
-            exe.parent.mkdir(parents=True, exist_ok=True)
-            exe.write_text("#!/bin/sh\n")
-            exe.chmod(0o755)
+            (Path(cwd) / "build").mkdir(exist_ok=True)
+            if "engine" in argv:
+                exe = Path(cwd) / "build" / "engine" / "crucible"
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                exe.write_text("#!/bin/sh\n")
+                exe.chmod(0o755)
             if "crucible" in argv:
                 srv = Path(cwd) / "build" / "crucible"
                 srv.write_text("#!/bin/sh\n")
                 srv.chmod(0o755)
+            for arg in argv:
+                if arg.startswith("build/lib/libcrucible_") and arg.endswith(".so"):
+                    so = Path(cwd) / arg
+                    so.parent.mkdir(parents=True, exist_ok=True)
+                    so.write_text("x")
             return hostmod.Result(0, "")
         return hostmod.Result(0, "")
 
@@ -163,9 +226,9 @@ class FakePrompt:
 
 
 class ModesNo(FakePrompt):
-    """A FakePrompt that gives the default (no) to the optional-mode questions of setup (the 16-bit n-gram table and the
-    abliterated mode). Setup asks them only while the config does not hold an answer, so a list answer would shift."""
-    MODES = ("Build the 16-bit n-gram table now?", "Turn on the abliterated mode")
+    """A FakePrompt that gives the default to the optional-mode questions of setup (the 16-bit n-gram table, the
+    abliterated mode and the trunk of nemochonk). Setup asks them only while the config does not hold an answer, so a list answer would shift."""
+    MODES = ("Build the 16-bit n-gram table now?", "Turn on the abliterated mode", "Trunk weights")
 
     def __call__(self, question, default=""):
         if question.startswith(self.MODES):
@@ -205,7 +268,7 @@ def state_disk(host, disk="pci0000:00/0000:01:00.0/nvme/nvme0/nvme0n1", partitio
 
 def make_machine(tmp, *, gtt=GTT_OK, gtt_used=2_000_000, vram_used=600_000_000, version="10.2.0", rocm=True,
                  hipcc=True, mem_total_kb=130_000_000, cmdline="root=/dev/nvme0n1p2 rw", py=(3, 14, 0),
-                 free=2_000_000_000_000, busy_ports=(), deny=(), tools=("make", "g++", "git", "sudo"),
+                 free=2_000_000_000_000, busy_ports=(), deny=(), tools=("make", "cmake", "g++", "git", "sudo"),
                  groups=("video", "render"), platform="linux", libs=(), kfd_gfx=None, rocminfo=True, env=None,
                  cgroup=SHELL_CGROUP):
     """Build a healthy fake machine under tmp/machine. Arguments break one thing at a time.
@@ -281,6 +344,24 @@ def make_repo(tmp):
     (repo / "requirements-cpu.txt").write_text("numpy\n")
     (repo / "VERSION").write_text("0.31.0\n")
     return repo
+
+
+def flash_next(argv, repo, host):
+    """The words of a setup command, with the Flash-Next pack of this machine when a --yes run names no model. The tests of
+    the packs, the state folder, the service and the key use it: Flash-Next has every step and option of setup."""
+    from crucible_cli import machine, settings
+    argv = list(argv)
+    if "--yes" in argv and not {"--pack", "--model"} & set(argv) and settings.saved_model(repo) is None:
+        argv += ["--pack", machine.of_host(host).pack]
+    return argv
+
+
+def flash_build(repo, host, **kw):
+    """settings.build with the Flash-Next pack of this machine when nothing names a model."""
+    from crucible_cli import machine, settings
+    if not {"pack", "model"} & set(kw) and settings.saved_model(repo) is None:
+        kw["pack"] = machine.of_host(host).pack
+    return settings.build(repo, host, **kw)
 
 
 def shown(text, repo, host=None):

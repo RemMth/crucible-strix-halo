@@ -70,13 +70,14 @@ class ServiceMatchesReadmeTest(unittest.TestCase):
         for spec in packs.PACKS.values():
             self.assertNotIn("CRUCIBLE_PF_LAUNCH_ROWS", spec.extra_env, spec.bpw)
 
-    def test_the_service_argv_holds_the_readme_flags(self):
+    def test_the_service_argv_delegates_auto_fit_and_sets_consistent_policy(self):
         for pack in packs.PACKS:
             env, argv = service_command(pack)
-            values = flag_values(argv)
-            for flag, value in README_FLAGS.items():
-                self.assertEqual(values.get(flag), value, f"{pack} {flag}")
-            self.assertIn("--vision", argv)
+            for flag in README_FLAGS:
+                self.assertNotIn(flag, argv, f"{pack} delegates {flag} to crucible serve")
+            self.assertNotIn("--vision", argv)
+            self.assertEqual(argv[argv.index("--default-thinking") + 1], "on")
+            self.assertIn("--state-dir", argv)
 
     def test_the_service_sets_no_other_engine_word(self):
         env, argv = service_command("4.05")
@@ -116,18 +117,17 @@ class RawServerDefaultsTest(unittest.TestCase):
         reserve = int(re.search(r"pub const HOST_RESERVE_MIB_DEFAULT:\s*i64\s*=\s*(\d+);", run_rs)[1])
         self.assertEqual(str(ctx), measured.SERVER_FLAGS["--ctx"])
         self.assertEqual(ctx, measured.PLAIN_CTX)  # the highest context without YaRN
-        settings = (ROOT / "engine/serve/serve_settings.h").read_text()
+        limits = (ROOT / "engine/serve/serve_limits.h").read_text()
         self.assertEqual(cache, 2048)
-        self.assertEqual(int(re.search(r"kLegacyCacheMib\s*=\s*(\d+);", settings)[1]), cache)
+        self.assertEqual(int(re.search(r"kLegacyCacheMib\s*=\s*(\d+);", limits)[1]), cache)
         self.assertEqual(str(reserve), measured.SERVER_FLAGS["--host-reserve-mib"])
 
-    def test_the_service_still_passes_every_value(self):
+    def test_the_service_delegates_auto_fit_and_clamp_defaults(self):
         for pack in packs.PACKS:
             _, argv = service_command(pack)
-            values = flag_values(argv)
-            for flag in ("--ctx", "--conversation-cache-mib", "--host-reserve-mib"):
-                self.assertIn(flag, values, flag)
-            self.assertIn("--clamp-max-tokens", argv)
+            for flag in ("--ctx", "--conversation-cache-mib", "--host-reserve-mib", "--clamp-max-tokens"):
+                self.assertNotIn(flag, argv, flag)
+            self.assertEqual(argv[argv.index("--default-thinking") + 1], "on")
 
 
 

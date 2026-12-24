@@ -62,6 +62,18 @@ impl Wire {
         Ok(())
     }
 
+    /// Prometheus text exposition.
+    pub fn send_text(&mut self, status: u16, body: &str, content_type: &str) -> Res<()> {
+        self.send_response(status);
+        self.send_header("Content-Type", content_type);
+        self.send_header("Content-Length", &body.len().to_string());
+        self.send_header("Connection", "close");
+        self.end_headers()?;
+        self.write(body.as_bytes())?;
+        self.close_connection = true;
+        Ok(())
+    }
+
     /// Handler.sse: one data event (a dict, or the text "[DONE]").
     pub fn sse(&mut self, body: &Value) -> Res<()> {
         let encoded = match body {
@@ -97,11 +109,41 @@ impl Wire {
     }
 }
 
+/// A part of a reply that holds text and calls.
+pub enum Part<'a> {
+    Text(&'a str),
+    Call(&'a Value),
+}
+
 /// What a sink reads of its CompletionResponse.
+#[derive(Default)]
 pub struct OutView {
     pub prompt_count: i64,
     /// The client stop string that ended the reply (output_sink.stop_sequence), or None.
     pub matched: Option<String>,
+    /// Where each call of a whole reply stands in its text (byte offsets). A call without a site follows the text.
+    pub call_sites: Vec<usize>,
+}
+
+impl OutView {
+    /// The text and the calls of a whole reply in the order in which the model wrote them.
+    pub fn parts<'a>(&self, message: &'a Value) -> Vec<Part<'a>> {
+        let text = message.get("content").and_then(Value::as_str).unwrap_or("");
+        let calls = message.get("tool_calls").and_then(Value::as_list).unwrap_or_default();
+        let (mut parts, mut from) = (vec![], 0);
+        for (index, call) in calls.iter().enumerate() {
+            let at = self.call_sites.get(index).map_or(text.len(), |&at| at.clamp(from, text.len()));
+            if at > from {
+                parts.push(Part::Text(&text[from..at]));
+            }
+            parts.push(Part::Call(call));
+            from = at;
+        }
+        if from < text.len() {
+            parts.push(Part::Text(&text[from..]));
+        }
+        parts
+    }
 }
 
 /// The writer of another API's shapes in place of the chat chunks (output_sink.Sink).

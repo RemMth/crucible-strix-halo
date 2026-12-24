@@ -6,11 +6,12 @@
 use crate::dict;
 use crate::error::ApiError;
 pub use crate::metrics_batch::{
-    add_chunk, code_frames, engine_error_line, engine_exit_line, prefix_cache_line, prefill_line, restore_seconds_of,
+    add_chunk, code_frames, engine_error_line, engine_exit_line, prefill_line, prefix_cache_line, restore_seconds_of,
     worker_error_line, Frame, Trace, TraceEntry, WorkerError, CHUNK_LIMIT, TRACE_LIMIT,
 };
 pub use crate::metrics_draft::{
-    decode_line, draft_fields, draft_position_fields, emit_turn, note_token, DECODE_LINE_SECONDS,
+    decode_line, decode_line_due, draft_fields, draft_position_fields, emit_turn, final_progress_decode_line,
+    has_live_drafts, note_token, progress_decode_line, DECODE_LINE_SECONDS,
 };
 pub use crate::metrics_load::{
     advance_seq_match, count_pass, count_token, count_token_seqs, file_id, load_fields, MARKERS, STAGE_STATES,
@@ -192,6 +193,38 @@ pub fn end_of_turn_kept_line(request_id: &Value, where_: &str, completion_tokens
     format!("crucible_end_of_turn_kept {}", dumps_log(&Value::Dict(d)))
 }
 
+/// Structured metric line emitted when Stage 2 thinking loop guard escalates to close_thinking.
+pub fn thinking_loop_guard_line(
+    request_id: &Value,
+    completion_tokens: i64,
+    period: usize,
+    repeats: usize,
+    window_dup: f64,
+) -> String {
+    let dup = if window_dup.is_finite() { (window_dup * 10_000.0).round() / 10_000.0 } else { 0.0 };
+    let d = dict! {
+        "request_id" => log_id(Some(request_id)),
+        "completion_tokens" => completion_tokens,
+        "period" => period as i64,
+        "repeats" => repeats as i64,
+        "window_dup" => dup,
+    };
+    format!("crucible_thinking_loop_guard {}", dumps_log(&Value::Dict(d)))
+}
+
+/// One tool-call retry: the reason code of the first call, the result, and the tokens that the reply does not hold.
+pub fn tool_call_retry_line(
+    request_id: &Value,
+    streamed: bool,
+    invalid: Option<&str>,
+    rescued: bool,
+    discarded: i64,
+) -> String {
+    let d = dict! {"request_id" => log_id(Some(request_id)), "streamed" => streamed,
+    "invalid" => invalid.map(Value::str).unwrap_or(Value::Null), "rescued" => rescued, "discarded_tokens" => discarded};
+    format!("crucible_tool_call_retry {}", dumps_log(&Value::Dict(d)))
+}
+
 /// request_line(first_turn, event, closed=None, cont_turn=None, cont_event=None): the crucible_turn line of a
 /// request whose think block the server closed, or that the server logs itself (metrics_turn::request_line).
 /// A continuation needs closed (Python reads closed.tokens); without it the line is the first job's.
@@ -213,6 +246,12 @@ pub fn request_line(
 /// final_decode_line(turn_text, owner)
 pub fn final_decode_line(turn_text: &str, owner: &Dict) -> Option<String> {
     crate::metrics_draft::final_decode_line(turn_text, owner)
+}
+
+/// Last crucible_decode line: draft counters when the turn has them, otherwise decode progress.
+pub fn final_decode_or_progress(turn_text: &str, owner: &Dict, active_decoders: i64) -> Option<String> {
+    crate::metrics_draft::final_decode_line(turn_text, owner)
+        .or_else(|| crate::metrics_draft::final_progress_decode_line(turn_text, owner, active_decoders))
 }
 
 #[cfg(test)]
@@ -267,6 +306,7 @@ mod tests {
             fallback_line(&id, 1, true, None, None, false),
             tool_pass_line(&id, true, 1, &[]),
             end_of_turn_kept_line(&id, "tool", 1, 1),
+            thinking_loop_guard_line(&id, 80, 4, 20, f64::NAN),
             engine_error_line(&id, "open", None, false, false),
         ] {
             let options = pyjson::LoadOptions { finite_only: true, ..Default::default() };

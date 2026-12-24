@@ -28,6 +28,31 @@ struct Projection {
   int out_dim;
 };
 
+static void TestCoalescedExactMoe() {
+  for (int k : {1, 15, 2, 25, 3, 35, 4, 5, 6, 7, 8}) {
+    for (int slots : {0, 1, 6, 36, 1536, 65535, 65536}) {
+      const bool use = Dsv41MoeWidths::FastWidth(k) && slots > 0 && slots <= 65535;
+      CHECK(Dsv41MoeWidths::CoalescedExact(k, slots, 5120, 2304) == use);
+      CHECK(!Dsv41MoeWidths::CoalescedExact(k, slots, 5119, 2304));
+      CHECK(!Dsv41MoeWidths::CoalescedExact(k, slots, 5120, 2303));
+    }
+  }
+}
+
+static void TestExactRowTiles() {
+  for (int k : {5, 6}) {
+    for (int rows : {0, 1, 5, 6, 7, 11, 12, 13, 128, 256, 4096, 6 * 65535, 6 * 65535 + 1}) {
+      const int tiles = Dsv41ExactRowTiles(true, rows, k, 5120, 2304);
+      CHECK(tiles == (rows > 6 && rows <= 6 * 65535 ? (rows + 5) / 6 : 0));
+      CHECK(Dsv41ExactRowTiles(false, rows, k, 5120, 2304) == 0);
+    }
+    CHECK(Dsv41ExactRowTiles(true, 256, k, 4096, 1024) == 43);
+    CHECK(Dsv41ExactRowTiles(true, 256, k, 4095, 1024) == 0);
+    CHECK(Dsv41ExactRowTiles(true, 256, k, 4096, 1023) == 0);
+  }
+  for (int k : {0, 1, 15, 2, 25, 3, 35, 4, 7, 8}) CHECK(Dsv41ExactRowTiles(true, 256, k, 4096, 1024) == 0);
+}
+
 static void TestPackedWidths() {
   CHECK(Dsv41PackedDenseWidth(5));
   CHECK(Dsv41PackedDenseWidth(6));
@@ -159,9 +184,52 @@ static void TestMixedWidths() {
   CHECK(!Dsv41MoeWidths::Detect(experts).Fast());
 }
 
+// A batch of 7 to 63 rows streams each weight tile once for up to 32 rows. CRUCIBLE_EXACT=1 never takes this path.
+static void TestWideDecode() {
+  constexpr auto g = kDeepseekV41Flash;
+  for (int rows = 0; rows <= 80; ++rows) {
+    const bool wide = rows >= 7 && rows <= 63;
+    for (int k : {4, 5, 6}) {
+      CHECK(Dsv41UseWideExl3(false, rows, k, g.hidden_size, g.q_lora_rank) == wide);
+      CHECK(Dsv41UseWideExl3(false, rows, k, g.hidden_size, 129280) == wide);
+      CHECK(!Dsv41UseWideExl3(true, rows, k, g.hidden_size, g.q_lora_rank));
+      CHECK(!Dsv41UseWideExl3(false, rows, k, g.hidden_size + 64, g.q_lora_rank));
+      CHECK(!Dsv41UseWideExl3(false, rows, k, g.hidden_size, g.q_lora_rank + 64));
+    }
+    for (int k : {-1, 0, 1, 15, 2, 25, 3, 35, 7, 8}) CHECK(!Dsv41UseWideExl3(false, rows, k, 5120, 1280));
+    // The Engram projection gains from two rows. The router has too few columns to fill the GPU.
+    CHECK(Dsv41UseWideF16(false, rows, true, true, 6144, 25600) == (rows >= 2 && rows <= 63));
+    CHECK(!Dsv41UseWideF16(true, rows, true, true, 6144, 25600));
+    CHECK(!Dsv41UseWideF16(false, rows, false, true, 6144, 25600));
+    CHECK(!Dsv41UseWideF16(false, rows, true, true, 5120, 384));
+    CHECK(!Dsv41UseWideF16(false, rows, true, true, 6144 + 32, 25600));
+    // The vision aligner takes FP32 activations, which an FP16 input copy would round.
+    CHECK(!Dsv41UseWideF16(false, rows, true, false, 9216, 5120));
+    // Every strip stays on the wide path, so a row has the same reduction order in every batch.
+    if (wide) {
+      const int strip = Dsv41WideStripRows(rows);
+      CHECK(strip <= kDsv41WideTileRows && strip * 2 >= rows);
+      for (int r0 = 0; r0 < rows; r0 += strip) CHECK(std::min(strip, rows - r0) >= kDsv41WideMinRows);
+    }
+    CHECK(Dsv41UseWideMoe(false, true, rows, 256) == (rows >= 9 && rows <= 63));
+    CHECK(!Dsv41UseWideMoe(true, true, rows, 256) && !Dsv41UseWideMoe(false, false, rows, 256));
+  }
+  // The group kernel holds one table entry for each expert id.
+  CHECK(Dsv41UseWideMoe(false, true, 24, kDsv41GroupExperts));
+  CHECK(!Dsv41UseWideMoe(false, true, 24, kDsv41GroupExperts + 1));
+  // No row count falls between the wide path and the packed prefill path.
+  CHECK(Dsv41UsePackedDense(false, 64, true, 6, false, 5120, 1280));
+  // 63 rows of six experts fit the shared-memory tables of the group kernel.
+  CHECK((kDsv41PackedMinRows - 1) * g.num_experts_per_tok <= kDsv41GroupSlots);
+  CHECK(g.n_routed_experts <= kDsv41GroupExperts);
+}
+
 int main() {
+  TestWideDecode();
   TestMixedWidths();
   TestPackedWidths();
+  TestExactRowTiles();
+  TestCoalescedExactMoe();
   TestFlashProjections();
   TestShapeLimits();
   TestPolicyProperty();

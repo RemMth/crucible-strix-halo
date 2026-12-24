@@ -29,7 +29,7 @@ The geometry matches [NEMOCHONK_DESIGN.md](NEMOCHONK_DESIGN.md), [forward.h](../
 | Reusable DSA score reservation | `4 B / token` | 4 | 256 |
 | Total unified pool budget unit | `64 * 6,440` | 6,440 | 412,160 |
 
-Consider a 128 GB unified memory host with default packed weights (`52.69 GB` text and MTP weights, `1.25 GiB` workspace, and host reserve):
+Consider a 128 GB unified memory host with default packed weights (`52.71 GB` text and MTP weights, `1.25 GiB` workspace, and host reserve):
 
 - A `65 GiB` (`69,793,218,560` bytes) unified KV pool holds `169,335` pages at `412,160` bytes per page. This provides `10,837,440` token-positions.
 - After reserving O(1) GDP recurrent state banks and turn checkpoints, `165,000` pages use `63.34 GiB` (`63.3359 GiB`). Those pages provide `10,560,000` token-positions across all active sequences and cached prefixes.
@@ -104,6 +104,11 @@ In paged mode, NemoChonk, Qwen4, Flash-Next, GLM-5.3 and DeepSeek-V4.1 write to
 A `.gdp` file holds a checkpoint: GDP for NemoChonk, KDA for GLM-5.3, GDN for Qwen4 and Flash-Next,
 or the DeepSeek-V4.1 state. The legacy host cache uses a small state file and 4,096-token block files instead.
 See [Conversation cache](CONVERSATION_CACHE.md) for non-paged families and the legacy `--exact` path.
+
+`--state-disk-gib` covers this folder, the `kv_pages_v1/` folders of other identities and the legacy state folders.
+The store removes the unused folders of other identities before its own pages, at start and before a page write.
+[state_siblings.h](../engine/runtime/state_siblings.h) holds the rule for both disk stores.
+See [The disk limit covers the whole state folder](CONVERSATION_CACHE.md#the-disk-limit-covers-the-whole-state-folder).
 
 NemoChonk and GLM-5.3 save state at the last full page before a partial prompt boundary.
 The exact partial state stays in RAM. Before a disk read, these controllers check the in-memory file index.
@@ -225,10 +230,25 @@ Phase 2C replaces the monolithic startup KV slab with chunked dynamic GPU segmen
 - **Idle contraction**: `--kv-idle-shrink-seconds` sets the delay in seconds (default `45`, `0` disables it).
   Active and cold pages together must occupy at most half the capacity of the remaining segments throughout the delay.
   The last segment must contain no cold pages. Active pages must fit in free space in earlier segments.
+- **Age limit for cold pages**: `--kv-cold-max-idle-seconds N` lets idle contraction evict cold pages that no request
+  used for `N` seconds. The default, `0`, keeps cold pages until memory pressure or an allocation needs the space.
+  A cache hit or a reload from disk restarts the age of the pages that it uses. The limit needs idle contraction, so the server refuses it
+  together with `--kv-idle-shrink-seconds 0`.
+  - The age counts from the first maintenance step that sees the page cold, so a page never expires early.
+    An idle server does this step about every 10 seconds. A `GET /v1/crucible/kv-pool` request also does it
+    when no request is open.
+  - Expired pages do not count toward the half-capacity rule and do not keep the last segment.
+    When the idle delay is also over and no request is active, the pool releases all unused segments in one step,
+    down to the segment floor. With active requests, it releases one segment per idle delay.
+  - Expired pages stay usable until contraction or an allocation takes them. Contraction evicts them without a disk
+    write and counts them in `stats.idle_shrink_evicted_pages`.
 - **Memory pressure**: the pool can contract immediately when available memory falls below the reserve or memory PSI `some avg10` reaches `10`.
   The pool can evict cold subtrees without a disk write. It relocates active pages before it releases a segment.
   The counters in `stats` count all cold pages that contraction evicts, including descendants in other segments.
   The pool logs eviction counts and the reason to stderr at most once every 30 seconds.
+
+- **On-demand release**: `POST /v1/crucible/kv-pool/release` contracts the pool at once, also at normal pressure.
+  See [On-demand release](#on-demand-release-post-v1cruciblekv-poolrelease).
 
 ### Live mid-generation LIFO pause and resume
 
@@ -364,6 +384,39 @@ On Mistral 5 Nano, the route returns sanitized numeric metrics and opaque reques
 ```
 
 In each `segments.items[]` entry, `pages_active` is the total count of active pages in that segment and `pages_shared` is the count of active pages with `active_ref > 1` (`unique = pages_active - pages_shared`).
+
+### On-demand release (`POST /v1/crucible/kv-pool/release`)
+
+Cold cached prefixes stay in memory while host pressure is normal. On a host with more than one model, the start check
+of another model cannot see that this memory is reclaimable. An orchestrator can send this request before it starts
+the other model:
+
+```sh
+curl -sS http://127.0.0.1:8000/v1/crucible/kv-pool/release \
+  -H 'Content-Type: application/json' -d '{"target_segments": 2}'
+```
+
+- `target_segments` is optional, `0` to `256`. The default, `0`, selects the segment floor (`--kv-min-segments`).
+  A lower value than the floor has the same effect as the floor.
+- The pool retires segments from the end, as a memory pressure contraction does. It evicts the cold pages in them
+  without a disk write and moves active pages first. It stops when active pages need the remaining segments.
+- With `--state-dir`, the release also stops at a segment that still has disk writes in progress. The status is 200,
+  but `allocated_segments` is higher than `target_segments`. Send the request again after a short wait.
+- The `stats` counters for idle and pressure contraction do not count these evictions. `evicted_pages` in the reply
+  and `cold_evictions` in `stats` count them.
+- The request uses the same `Host` and API key checks as `GET /v1/crucible/kv-pool`. It needs a JSON body, `{}` or more.
+- The release runs after the engine command that is in progress. After 30 seconds the server returns status 503
+  and cancels the release, unless the engine already runs it. The server also returns status 503 when eight other
+  releases wait, or when the engine stops.
+- The pool can grow again when a request needs more pages.
+
+```json
+{"object": "crucible.kv_pool.release", "schema_version": 1, "supported": true, "target_segments": 2,
+ "allocated_segments": 2, "min_segments": 2, "released_segments": 19, "released_bytes": 6574571520,
+ "evicted_pages": 4642, "model": "qwen4-35b-a3b"}
+```
+
+Backends without a unified pool return `"supported": false` and release nothing.
 
 ## Phase 3A dynamic unified KV pool for Qwen4 and Flash-Next
 

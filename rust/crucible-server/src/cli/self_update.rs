@@ -19,7 +19,7 @@ use std::time::Duration;
 pub const DEFAULT_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/jaedync/crucible-strix-halo/releases/download";
 pub const ARCH: &str = "gfx1151";
 pub const ROCM_SERIES: &str = "10.2";
-pub const CORE_FAMILIES: [&str; 6] = ["deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4"];
+pub const CORE_FAMILIES: [&str; 7] = ["deepseekv41", "flashnext", "glm5next", "inkling2", "muse_glimmer", "nemochonk", "qwen4"];
 const MAX_SUMS_BYTES: u64 = 1024;
 const MAX_ARCHIVE_BYTES: u64 = 3u64 << 30;
 const MAX_UNPACKED_BYTES: u64 = 4u64 << 30;
@@ -137,11 +137,15 @@ pub fn parse_and_validate_manifest(bytes: &[u8], expected_tag: &str) -> Result<V
     if !members.contains_key("crucible") {
         return Err("release manifest missing crucible binary".into());
     }
-    // Only the published five-plugin bundles predate the Nano plugin. Do not exempt new backports.
-    let historical = matches!(expected_tag,
+    // Only the published five-plugin and six-plugin bundles predate newer plugins. Do not exempt new backports.
+    let historical_five = matches!(expected_tag,
         "v0.44.27" | "v0.44.28" | "v0.44.29" | "v0.44.30" | "v0.44.31" | "v0.44.32" | "v0.44.33" | "v0.45.0" | "v0.45.1");
+    let historical_six = matches!(expected_tag,
+        "v0.46.0" | "v0.46.1" | "v0.46.2" | "v0.46.3" | "v0.46.4" | "v0.46.5" | "v0.46.6" | "v0.46.7" | "v0.46.8"
+        | "v0.47.0" | "v0.48.0" | "v0.48.1" | "v0.49.0" | "v0.50.0" | "v0.51.0" | "v0.51.1" | "v0.51.2" | "v0.51.3"
+        | "v0.51.4" | "v0.51.5" | "v0.51.6" | "v0.52.0" | "v0.53.0" | "v0.54.0" | "v0.55.0");
     for fam in CORE_FAMILIES {
-        if fam == "nemochonk" && historical {
+        if (fam == "nemochonk" && historical_five) || (fam == "muse_glimmer" && (historical_five || historical_six)) {
             continue;
         }
         let plugin = format!("libcrucible_{fam}.so");
@@ -701,11 +705,10 @@ pub fn execute_update<R: BufRead, W: Write>(
             return EXIT_FAILED;
         }
     };
-    // SAFETY: flock on an open regular file descriptor owned by `lock_file`.
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let Some(lock_guard) = FlockGuard::try_lock_exclusive(lock_file) else {
         say_line(writer, "crucible update: another update is already running. Nothing was changed.");
         return EXIT_FAILED;
-    }
+    };
 
     // Pre-download statvfs space check (fail closed before downloading).
     if let Err(err) = hf_hub::check_download_space(bin_dir, 0, MIN_UPDATE_FREE_BYTES, cfg.free_space_override) {
@@ -731,8 +734,33 @@ pub fn execute_update<R: BufRead, W: Write>(
         &mut say,
     );
     let _ = fs::remove_dir_all(&stage_dir);
-    drop(lock_file);
+    drop(lock_guard);
     res
+}
+
+/// Exclusive advisory `flock` guard that explicitly unlocks (`LOCK_UN`) before closing the fd.
+/// Without explicit `LOCK_UN`, a sibling thread's concurrent `fork()` briefly duplicates the open
+/// file description until `exec()` fires `O_CLOEXEC`, keeping the lock held across `close()`.
+struct FlockGuard(fs::File);
+
+impl FlockGuard {
+    fn try_lock_exclusive(file: fs::File) -> Option<Self> {
+        // SAFETY: flock on an open regular file descriptor owned by `file`.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            Some(Self(file))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        // SAFETY: unlocks the open file description owned by `self.0` before closing it.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1012,7 +1040,10 @@ mod tests {
     use std::sync::Arc;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("crucible-selfupd-{tag}-{}", std::process::id()));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("crucible-selfupd-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -1119,6 +1150,44 @@ mod tests {
     fn write_exec(path: &Path, content: &str) {
         fs::write(path, content).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn regression_manifest_historical_five_six_and_seven_plugin_tags() {
+        let make_manifest = |tag: &str, fams: &[&str]| {
+            let commit = "c".repeat(40);
+            let mut members = Dict::new();
+            let add = |m: &mut Dict, name: &str| {
+                let mut e = Dict::new();
+                e.insert("size".into(), Value::Int(128));
+                e.insert("sha256".into(), Value::str("a".repeat(64)));
+                m.insert(name.into(), Value::Dict(e));
+            };
+            add(&mut members, "crucible");
+            for f in fams {
+                add(&mut members, &format!("libcrucible_{f}.so"));
+            }
+            let mut bi = Dict::new();
+            bi.insert("commit".into(), Value::str(&commit));
+            bi.insert("dirty".into(), Value::str("0"));
+            let mut doc = Dict::new();
+            doc.insert("schema_version".into(), Value::Int(2));
+            doc.insert("tag".into(), Value::str(tag));
+            doc.insert("commit".into(), Value::str(&commit));
+            doc.insert("arch".into(), Value::str(ARCH));
+            doc.insert("rocm_series".into(), Value::str(ROCM_SERIES));
+            doc.insert("build_info".into(), Value::Dict(bi));
+            doc.insert("members".into(), Value::Dict(members));
+            pyjson::dumps(&Value::Dict(doc)).into_bytes()
+        };
+        let five = ["deepseekv41", "flashnext", "glm5next", "inkling2", "qwen4"];
+        let six = ["deepseekv41", "flashnext", "glm5next", "inkling2", "nemochonk", "qwen4"];
+        assert!(parse_and_validate_manifest(&make_manifest("v0.45.1", &five), "v0.45.1").is_ok());
+        assert!(parse_and_validate_manifest(&make_manifest("v0.46.0", &five), "v0.46.0").is_err());
+        assert!(parse_and_validate_manifest(&make_manifest("v0.54.0", &six), "v0.54.0").is_ok());
+        assert!(parse_and_validate_manifest(&make_manifest("v0.55.0", &six), "v0.55.0").is_ok());
+        assert!(parse_and_validate_manifest(&make_manifest("v0.56.0", &six), "v0.56.0").is_err());
+        assert!(parse_and_validate_manifest(&make_manifest("v0.56.0", &CORE_FAMILIES), "v0.56.0").is_ok());
     }
 
     #[test]
@@ -1350,6 +1419,32 @@ mod tests {
         let dup_unicode = br#"{"schema_version":2,"tag":"v0.45.0","\u0074ag":"v0.45.0"}"#;
         assert!(parse_and_validate_manifest(dup_unicode, "v0.45.0").is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flock_guard_unlocks_immediately_even_when_open_file_description_is_duplicated() {
+        let dir = temp_dir("flock");
+        let lock_path = dir.join(".crucible-update.lock");
+        let f1 = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).unwrap();
+        let guard = FlockGuard::try_lock_exclusive(f1).expect("initial lock must succeed");
+
+        // A second independent open must fail while the guard is held.
+        let f_busy = OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        assert!(FlockGuard::try_lock_exclusive(f_busy).is_none(), "active lock must reject concurrent updater");
+
+        // Simulate a sibling test thread's fork() duplicating the open file description before exec().
+        let dup_fd = unsafe { libc::dup(guard.0.as_raw_fd()) };
+        assert!(dup_fd >= 0);
+
+        // Dropping FlockGuard must call LOCK_UN so a subsequent open acquires the lock immediately even
+        // before the duplicated fd is closed.
+        drop(guard);
+        let f2 = OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        let guard2 = FlockGuard::try_lock_exclusive(f2);
+        unsafe { libc::close(dup_fd) };
+        assert!(guard2.is_some(), "LOCK_UN on drop must release flock even with a duplicated fd");
+        drop(guard2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

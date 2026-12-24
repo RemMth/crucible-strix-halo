@@ -1,494 +1,220 @@
-# Quick start: from a new machine to a running server
+# Quick start
 
-This guide sets up Crucible the way we run it every day:
+This guide gets Crucible running on AMD Strix Halo (`gfx1151`) in two paths:
 
-- the **4.05 bpw pack** (the higher-quality pack),
-- the n-gram table read from the SSD (`CRUCIBLE_PLE_HOST=1`),
-- the optional SSD conversation cache (`--state-dir`) for reuse across restarts,
-- 4 sessions of 262,144 tokens, image input, and an OpenAI-compatible server on `127.0.0.1:8790`.
+- **[Path A](#path-a-install-and-serve-in-one-command):** Install the prebuilt release and serve a model in your terminal.
+- **[Path B](#path-b-interactive-setup-and-saved-settings):** Run `./crucible setup` to save settings, configure optional sidecars, and install a systemd user service.
 
-The 3.05 bpw pack (faster, lower quality), the 4.18 bpw pack (the quality of 4.05, slower) and the 16-bit
-n-gram table are options at the end.
+## Choose a model
 
-| | |
-|---|---|
-| Machine | Ryzen AI Max+ 395 with Radeon 8060S (gfx1151) and 128 GB of memory. A 96 GB machine (88 GiB to 120 GiB) runs the 3.05 pack with 2 sessions of 262,144 tokens. Other machines are not supported. |
-| Download | About 107 GB (the 4.05 pack). The 3.05 pack is about 85 GB, the 4.18 pack about 122 GB. |
-| Disk | About 110 GB for the pack (90 GB for 3.05, 125 GB for 4.18), plus up to 200 GiB (215 GB) for the conversation cache. Use an SSD. |
-| Time | One command: the pack download, plus about 1 to 2 minutes (it downloads the server and six plugins). Steps 3 to 6 by hand: the download, plus a source build with ROCm 10.2+. |
+| Machine memory | Recommended aliases | Additional aliases |
+|---|---|---|
+| 64 GB (56 GiB+) | `qwen4`, `inkling2`, `muse-glimmer` | `qwen4-4.5`, `qwen4-5.05`, `inkling2-5.10` |
+| 96 GB (88 GiB+) | `nemochonk`, `qwen4`, `inkling2`, `muse-glimmer` | 64 GB list and `flash-next-96g` |
+| 128 GB (120 GiB+) | `nemochonk`, `qwen4`, `glm5`, `deepseek`, `flash-next`, `inkling2`, `muse-glimmer` | `qwen4-4.5`, `qwen4-5.05`, `inkling2-5.10`, `flash-next-96g`, `flash-next-4.18`, `glm5-91g`, `deepseek-1017` |
 
-## One command
+Set the UMA frame buffer in BIOS/UEFI to `512 MB` so Linux exposes the full memory class.
+Run `./crucible models` to check disk sizes and fit on your machine (add `--json` for licenses).
 
-Use ROCm 10.2+ for both the release engine and source builds. If the machine has no ROCm or runs an older system ROCm (such as 7.x), use the isolated private ROCm 10.2 runtime that setup offers below (`./crucible setup --private-runtime yes`):
+Per-model setup and client guides:
+
+- **[NemoChonk Nano (Mistral 5 Nano)](models/nemochonk.md):** `nemochonk` (~64 GB, 96 to 128 GB RAM).
+- **[Qwen 4 35B-A3B](models/qwen4.md):** `qwen4` (~31 GB), `qwen4-4.5`, `qwen4-5.05` (64 to 128 GB RAM).
+- **[Muse-Glimmer-1.5-30B](models/muse-glimmer.md):** `muse-glimmer` (~18 GB, 64 to 128 GB RAM).
+- **[Inkling-2-Mini](models/inkling2.md):** `inkling2` (~16 GB), `inkling2-5.10` (64 to 128 GB RAM).
+- **[GLM 5.3 Flash](models/glm5.md):** `glm5` (~109 GB), `glm5-91g` (~98 GB, 128 GB RAM).
+- **[DeepSeek V4.1 Flash](models/deepseek.md):** `deepseek` (~328 GB), `deepseek-1017` (~333 GB, 128 GB RAM + 189 GiB NVMe).
+- **[Qwen 3.8 Flash Next](models/flash-next.md):** `flash-next`, `flash-next-96g`, `flash-next-4.18` (`turboderp/Qwen3.8-Flash-Next-exl3` revisions `4.05bpw_h6_ng6`, `3.05bpw_h5_ng5`, and `4.18bpw_h6_ng8`, also accepted via `--pack 4.05`, `3.05`, and `4.18`).
+
+## Path A: install and serve in one command
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-The script downloads the release, checks its sha256 and starts `./crucible setup`. Setup asks a few questions.
-Press Enter to take a default. It downloads the model (about 107 GB) and starts the server. The default install
-folder is the folder `crucible` in your home folder, and the default port is 8790.
-
-The installer checks the SHA-256 hash of the archive against `SHA256SUMS`.
-It checks the size and hash of each file against `manifest.json`.
-It installs the server at `build/crucible` and the plugins in `build/lib/`.
-The prebuilt files need no compiler. For an existing installation, see [Updates](UPDATES.md).
-
-Use `--source-build` to build from source. The installer still downloads the archive to check the tag commit.
-
-What the one command checks for steps 1 and 2:
-
-- The installer checks the tools (`git`, `curl`, `python3`, `sha256sum`) and the libraries of the engine.
-  It does not install ROCm. It does not change the kernel command line (only setup can, after you type yes: see step 2).
-- Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, the ROCm version (10.2+ passes with no message; older or unknown versions print a warning and offer `./crucible setup --private-runtime yes`), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
-  render node (the result of the `groups` check of step 1), 120 GiB or more of memory, and the GPU memory limit
-  (`mem_info_gtt_total` is 130 GB or more, the check of step 2). They also cover free GPU memory, disk space, the state
-  folder and the port.
-- A check that fails prints what to fix. Setup then does not start the server. It still downloads the pack first,
-  so do steps 1 and 2 before the one command.
-- The checks do not look at the `pacman` package, the group names, the kernel parameter text or `amd_iommu`. They test
-  the result. If every check passes, you do not need to run the check commands of steps 1 and 2 again.
-- The checks cannot do the work of steps 1 and 2 by themselves: install ROCm (or let setup download the private runtime),
-  and put the two parameters on the kernel command line (then restart). Setup can offer both. See the two sections below.
-
-Setup also sends one test request ("Say hello.") when the server is ready. This is the same as step 7. It shows in the
-server log as one request before yours. With the service, setup stops this first server and lets the service start the
-server again, so the model loads twice. The log of each step is in `.crucible/`. The file `.crucible/setup-state.json`
-holds the time of each step. The installer log has no times.
-
-The pack goes to the folder `models/` in the install folder (change it with `--models-dir`), in the folder
-`Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6`. Setup downloads it with the `hf download` command of step 5. If that folder
-holds the whole pack already (every file of the index), setup does not download it again.
-
-Setup asks one more question: "Install Crucible as a service?" The default is yes.
-A service starts at boot and restarts after a fault.
-
-To answer all questions in advance, add flags after `bash -s --`:
+The installer checks SHA-256 digests against `SHA256SUMS` and `manifest.json`, and installs the server and all seven plugins in `~/crucible`.
+It runs `./crucible doctor` and downloads no model weights.
+Choose a model and serve it:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- --yes --service yes --port 8790
+cd ~/crucible
+./crucible models
+./crucible serve nemochonk   # 64 GB machine: ./crucible serve qwen4
 ```
 
-- `--yes` takes the defaults and asks nothing.
-- `--yes` alone does not install the service. Setup prints a hint line instead.
-- `--service yes` or `--service no` answers the service question.
-- `--port N` sets the server port. Use it when port 8790 is busy.
-- `--dir FOLDER` sets the install folder. The folder must be new or empty. The installer refuses a folder that holds other files.
-- `--models-dir FOLDER` names the folder of the model pack. If the pack is there, setup does not download it.
-- `./crucible setup` suggests the default state folder only when Linux identifies a local SSD.
-  Use `--state-dir DIR` to choose a folder or `--no-state-dir` to keep states in memory.
+The first `serve` downloads the checkpoint into the Hugging Face cache (`HF_HUB_CACHE` or `~/.cache/huggingface/hub`) and listens on `http://127.0.0.1:8790`.
+All `./crucible` commands share that cache, so each model downloads once:
 
-Setup uses `sudo` in one case only: the kernel parameters of step 2, after you type `yes`. It shows the exact commands first, makes a
-backup of the file, and never restarts the machine. Any other answer changes nothing. `--yes` never applies this change. The installer asks
-once before it runs `sudo` for a missing package, and it shows the exact command first. Setup never installs a system package.
+```sh
+./crucible pull qwen4        # download with progress, resume, and 16 GiB SSD reserve (optional: --limit-rate 60M)
+./crucible list              # list cached models
+./crucible update            # update to the latest release with automatic rollback
+```
 
-### No ROCm on the machine
+To install and run setup in one line, pass flags after `bash -s --`:
 
-The best way is to install the current ROCm from your system (step 1). If the machine has no HIP runtime at all, setup offers
-the other way. It asks once (the default is yes):
+```sh
+curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- --model qwen4
+```
+
+Use `--dir FOLDER` for a custom empty install folder, or `--dry-run` to preview checks without changes.
+Pass `--source-build` to build `build/crucible` and the selected family's plugin (`build/lib/libcrucible_<family>.so`) from source; see [Build and test](BUILD.md).
+
+## Path B: interactive setup and saved settings
+
+`./crucible serve` runs in the foreground and saves no configuration.
+Use `./crucible setup` to pick a model, configure sidecars, save settings in `.crucible/`, test the server, and optionally install the systemd service:
+
+```sh
+./crucible setup
+```
+
+Abbreviated interactive session on a 64 GB machine (`...` omits the sidecar summary block):
 
 ```text
-No HIP runtime (ROCm) was found on this machine. Setup can download a private copy of the ROCm 10.2 runtime for Crucible:
-134 MB from stable.repo.amd.com, into <install folder>/.crucible/rocm-runtime. It needs no root and changes no system package.
+Crucible setup (press Enter for defaults).
+Uses sudo only if you confirm a kernel-parameter change; never restarts.
+Models for this 64 GB machine:
+Recommended:
+  1) qwen4            31 GB  Qwen4-35B-A3B 4.08 HQ
+     RAM 64 to 128 GB, Apache-2.0
+  2) inkling2         16 GB  Inkling-2-Mini 4.09 SAGE
+     RAM 64 to 128 GB, Apache-2.0
+  3) muse-glimmer     18 GB  Muse-Glimmer-1.5-30B 4.0 SC
+     RAM 64 to 128 GB, Apache-2.0
+Other variants:
+  4) qwen4-4.5        39 GB  4.5 bpw   64 to 128 GB, Apache-2.0
+  5) qwen4-5.05       46 GB  5.05 bpw  64 to 128 GB, Apache-2.0
+  6) inkling2-5.10    20 GB  5.10 bpw  64 to 128 GB, Apache-2.0
+ none: save settings only (no download)
+Model: type a number, an alias or none [qwen4]:
+...
+Turn on the abliterated mode (stock stays the default)? (y/N) [n]:
+Folder for the model files (31 GB) [~/.cache/huggingface/hub]:
+Folder for the conversation cache on the disk (type none to keep it in memory) [~/.cache/crucible/states]:
+Server port [8790]:
+Will other machines use this server? [no]:
 ```
 
-- The files come from AMD's own package index. Setup checks the sha256 of each file against a list that is in this release, and
-  it uses a file only when it matches. Setup copies the license files of AMD into `rocm-runtime/licenses/`.
-- It needs no root and changes no system package. The server then starts with `LD_LIBRARY_PATH` set to that folder. A ROCm that you
-  install later on the system is used instead.
-- `./crucible uninstall` removes it with the install folder (the plan names it).
-- Script use: `./crucible setup --yes --private-runtime yes`. With `--yes` and no `--private-runtime`, setup downloads nothing and prints
-  the two ways. `--private-runtime no` skips the question.
-- It is for the release engine (the one command). A source build (`make`) needs the compiler of a system ROCm.
-
-After the install, the server is ready. Go to step 7 to send a test request (use your port). The steps below are the
-same install in single steps, for a person or an agent that does not use the script.
-
-## Fast path: discover, pull, and serve
-
-Use the unified `build/crucible` binary from `~/crucible` (or your source checkout) to browse models, pull weights, check local caches, and start serving. With the private ROCm runtime in `.crucible/rocm-runtime`, run `./crucible` for `pull`, `list`, and `serve`. The wrapper prepends `.crucible/rocm-runtime/lib` to `LD_LIBRARY_PATH` before it runs `build/crucible`. If `install.sh` started a Flash-Next server on port `8790`, stop it or pass `--port` before serving another model:
+Non-interactive examples:
 
 ```sh
-build/crucible models            # curated models, disk sizes, and host RAM fit (--json for scripts)
-build/crucible pull qwen4        # download with live progress, ETA, and 16 GiB SSD reserve guard
-build/crucible list              # cached checkpoints, sizes, and detected modifiers (--dir DIR, --json)
-build/crucible serve qwen4       # serve by short alias, local path, or owner/repo[@rev]
-build/crucible setup             # guided host check (GTT, NVMe temp, ROCm, TMPDIR) and model picker
+./crucible setup --yes --model qwen4 --service yes
+./crucible setup --yes --model nemochonk --abliterated yes --nemo-trunk full-k54
+./crucible setup --yes --model none --private-runtime yes
 ```
 
-- **Curated aliases:** `qwen4`, `qwen4-4.5`, `qwen4-5.05`, `flash-next`, `flash-next-96g`, `flash-next-4.18`, `nemochonk`, `inkling2`, `inkling2-5.10`, `glm5`, `glm5-91g`, `deepseek`, and `deepseek-1017`. `./crucible models` prints the same catalog from a source checkout.
-- **Download controls:** `build/crucible pull` shows a single-line TTY progress bar (about 4 Hz) with file size, MB/s, ETA, and total percent. Piped or non-TTY output prints clean newline summaries with zero control codes. Pass `--limit-rate <MB/s>` to cap bandwidth. Before any download starts, Crucible checks remaining bytes plus a 16 GiB SSD safety reserve (`--force-space` overrides the reserve).
-- **Guided setup:** `build/crucible setup` checks GPU GTT capacity, NVMe temperature, ROCm runtime, and `TMPDIR`. It filters the model picker to host RAM, prints safe defaults, and offers immediate launch. Pass `--check`, `--dry-run`, `--offline`, or `--model <alias>` for non-interactive runs.
-- **Disk storage:** `serve` keeps state in memory unless you specify `--state-dir DIR`. The daily write limit is 300 GiB.
-  Use `--state-disk-max-temp-c 75` to pause writes at 75 °C. The default is 0 (off).
-  See [SSD wear](CONVERSATION_CACHE.md#ssd-wear) for read-only and unlimited writes.
+Common setup options:
 
-## For an LLM agent that follows this guide
+- `--model ALIAS`: choose a model, or `none` to save settings without downloading weights.
+- `--service yes|no`: install or skip the systemd user service (`--yes` alone does not install it).
+- `--abliterated yes|no`: opt-in [abliterated mode](ABLITERATED.md) for `nemochonk`, `qwen4`, `qwen4-5.05`, `flash-next`, or `flash-next-96g`.
+- `--nemo-trunk full-k54`: download the `1.88 GB` higher-precision trunk for `nemochonk` ([details](models/nemochonk.md#4-optional-sidecars)).
+- `--state-dir DIR`, `--no-state-dir`: disk KV cache (defaults to `~/.cache/crucible/states` on a local SSD for paged-KV models: `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`).
+- `--port N`, `--models-dir DIR`, `--download-anyway`, `--dry-run` (all seven families download to the Hugging Face cache; existing legacy `models/` Flash-Next packs stay usable).
+- Python environment: `./crucible` uses only the system Python standard library; setup creates `.venv` only for `--ngram16` or Qwen `--abliterated`.
 
-- Do the steps in order. Each step ends with a **Check**. Run it and compare the result.
-- If a check fails, you may use only the fallback that the step names. If the fallback also fails, stop. Report the
-  step, the command and its full output to the user. Do not try other changes.
-- Step 1 needs `sudo`. Get permission before you use it. Use `sudo` nowhere else.
-- Do not run any command of step 2, and do not answer `yes` to the kernel question of setup for the user. It changes the kernel
-  command line, and an error there can stop the machine from starting. Show the user the parameters and the instructions,
-  then wait for a confirmation that the machine has restarted. Never restart the machine yourself.
-- The "One command" section does the work of steps 3 to 6 in one run. Steps 1 and 2 still come first: do them by
-  hand, because the command does not install a system ROCm, and the kernel change needs the typed yes of the user. The setup checks of the
-  command test the result of steps 1 and 2 (see "What the one command checks"). If you use the command, you can skip
-  steps 3 to 6 and go to step 7. Setup sends its own test request.
-- Step 6 runs the server until you stop it. Start it in the background as the step shows, and read its log.
+### LAN access and API keys
 
-## Step 1: ROCm, the HIP compiler and GPU access
-
-Install ROCm 10.2+ for a source build or to use system ROCm directly. On systems with older ROCm (such as 7.x) or no system ROCm, use `./crucible setup --private-runtime yes` for an isolated ROCm 10.2 runtime.
-The engine needs the HIP runtime. A source build (step 4) also needs the HIP compiler. It uses no ROCm libraries (no rocBLAS, no
-hipBLAS). The tested system is Arch Linux with kernel 7.2.
-
-On Arch Linux:
+Loopback (`127.0.0.1`) needs no API key; for LAN or remote access, create a mode `0600` key file with `./crucible api-key` and see [Remote access](REMOTE_ACCESS.md):
 
 ```sh
-sudo pacman -Syu --needed base-devel git python hip-runtime-amd rocm-llvm rocminfo
+./crucible api-key                                                   # creates ~/.config/crucible/api-key
+./crucible serve qwen4 --host 0.0.0.0 --api-key-file ~/.config/crucible/api-key
+./crucible setup --api-key --bind 0.0.0.0                            # saves key path for setup and service
 ```
 
-`-Syu` also updates the rest of the system (Arch does not support a partial update). If the kernel was updated,
-restart before step 2. These packages give the ROCm version of the Arch repository. For the newest ROCm, follow AMD's
-instructions (https://rocm.docs.amd.com).
+Crucible serves plain HTTP with no TLS. Place it behind a TLS reverse proxy on untrusted networks.
 
-On another distribution, install the current ROCm with AMD's instructions for your distribution
-(https://rocm.docs.amd.com). You need `rocminfo`, and `hipcc` for a source build.
+## Host prerequisites
 
-Your user must be able to open the GPU. Run `groups`. If `render` or `video` is not in the list:
+Run `./crucible doctor` to check the host. Only fix the items that it flags.
+
+### ROCm 10.2 or private runtime
+
+Prebuilt releases need ROCm 10.2+ on the host, or Crucible's isolated private runtime (`134 MB` from `stable.repo.amd.com`, SHA-256 verified, no root, changes no system package):
+
+```sh
+./crucible setup --yes --model none --private-runtime yes
+```
+
+To use system ROCm instead (required for source builds), install ROCm 10.2+ (`hip-runtime-amd`, `rocm-llvm`, `rocminfo` on Arch Linux, or AMD's repository at https://rocm.docs.amd.com).
+
+**Check:** `/opt/rocm/bin/rocminfo | grep -m1 -o gfx1151` prints `gfx1151` (for system ROCm), or `./crucible doctor` reports `PASS rocm-version`.
+
+### GPU device groups
+
+Your user needs access to `/dev/kfd` and `/dev/dri/renderD*`. If `groups` omits `render` or `video`:
 
 ```sh
 sudo usermod -aG render,video "$USER"
 ```
 
-Then log out and log in again (or restart).
+Log out and log in again, then confirm both groups appear.
 
-**Check:**
+**Check:** `groups` includes `render` and `video`.
 
-```sh
-pacman -Q hip-runtime-amd                      # Arch: check installed HIP runtime version (ROCm 10.2+ or use --private-runtime yes)
-/opt/rocm/bin/hipcc --version | head -1
-/opt/rocm/bin/rocminfo | grep -m1 -o gfx1151   # expect: gfx1151
-groups                                         # expect: render and video in the list
-```
+### GPU memory kernel parameters
 
-## Step 2: let the GPU use the memory
-
-The GPU of Strix Halo uses the system memory. By default, Linux lets it use only part of it. The 4.05 pack with
-4 long sessions needs most of the 128 GB. On a 96 GB machine, setup prints the values for its memory size.
-
-First run the check at the end of this step. If it already shows the values, skip this step.
-
-**Let setup do it.** When the GPU memory check of `./crucible setup` fails, setup finds your boot method (GRUB, systemd-boot or a
-unified kernel image), prints the exact change (the old line, the new line and the commands), and asks. It applies the change with
-`sudo` only after you type `yes`. Any other answer changes nothing, and `--yes` never applies it. Setup makes a backup of the file
-(`FILE.crucible-bak-DATE`) first, restores it if a command fails, and never restarts the machine. You restart it, then run
-`./crucible setup` again. If setup does not find exactly one boot file that matches this machine, it prints the change and stops.
-The sections below are the same change by hand.
-
-The test machine has these kernel parameters:
+Linux limits unified GPU memory by default.
+On a 128 GB host, add these kernel parameters. On 96 GB or 64 GB, `./crucible doctor` prints the values for your RAM:
 
 ```text
 amdgpu.gttsize=126976 ttm.pages_limit=32505856
 ```
 
-The test machine also has `amd_iommu=off`, and the GPU memory (UMA frame buffer) in the firmware setup is set to
-512 MB. All reference runs used those two settings.
+- **Automatic with backup:** When `./crucible setup` finds a low GTT limit, it locates your boot file (systemd-boot, GRUB, or UKI) and prints the diff. It backs up the file, applies the edit with `sudo` only after you type `yes`, and never restarts.
+- **Manual:** Add the parameters to `/boot/loader/entries/*.conf` (systemd-boot), `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` then `sudo grub-mkconfig -o /boot/grub/grub.cfg`, or `/etc/kernel/cmdline` then rebuild your UKI (`sudo mkinitcpio -P`). Keep existing parameters and restart.
 
-Add the two parameters to the kernel command line. Keep every parameter that is already there (see `cat /proc/cmdline`),
-and do not add a parameter twice. Where the line is depends on how your system starts:
+**Check (after restart):** `cat /sys/class/drm/card*/device/mem_info_gtt_total` reports about `133000000000` on a 128 GB host. Run `./crucible doctor` and confirm `PASS gtt`.
 
-- systemd-boot with entry files: the `options` line of your entry in `/boot/loader/entries/`.
-- GRUB: `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
-- A unified kernel image (UKI): usually `/etc/kernel/cmdline`, then build the image again with your tool
-  (for example `sudo mkinitcpio -P`).
-- Another boot loader: see its documentation.
-
-Keep a working boot entry until the new one starts. An error in the command line can stop the machine from starting.
-Then restart.
-
-**Check** (after the restart):
+## Verify with one request
 
 ```sh
-tr ' ' '\n' < /proc/cmdline | grep -E 'gttsize|pages_limit'
-cat /sys/class/drm/card*/device/mem_info_gtt_total 2>/dev/null   # expect one line: about 133000000000
+curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"crucible","messages":[{"role":"user","content":"Reply with one word: ready."}],"max_tokens":64}'
 ```
 
-The GPU can then use about 124 GiB of the 128 GiB. Do not run a desktop session or other large programs while the
-server runs.
-
-## Step 3: the code and the Python environment
-
-Python 3.12 or newer is needed:
-
-```sh
-python3 -c 'import sys; print(sys.version_info >= (3, 12))'   # expect: True
-```
-
-```sh
-git clone https://github.com/jaedync/crucible-strix-halo.git
-cd crucible-strix-halo
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-cpu.txt
-python -m pip install -U huggingface_hub
-```
-
-Run every later step in this folder, with the environment active. In a new terminal, run `cd crucible-strix-halo`
-and `. .venv/bin/activate` again.
-
-**Check:**
-
-```sh
-hf version
-```
-
-## Step 4: build the engine and unified binary
-
-Building from source requires Rust (`cargo` 1.91 or newer) and the C++20/ROCm toolchain.
-
-```sh
-make && make crucible
-```
-
-The build uses one compile job by default. More jobs (`make -j2`) need more memory; see [BUILD](BUILD.md).
-
-With a ROCm 10.2 compiler, `make` builds with plain `hipcc` (or CMake/Ninja builds the modular per-family plugins). `ALLOW_ROCM10=1` is still accepted and has no effect.
-
-Fallback: if `make` stops with `argument facts drift` (another ROCm build), run `make SPLIT=0 && make crucible`. It builds with plain
-`hipcc`, which takes longer. Please report the drift as an issue.
-
-**Check:**
-
-```sh
-test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.46.0 or newer
-```
-
-## Step 5: download the 4.05 pack
-
-Read the [model license note](THIRD_PARTY.md#model-weights) first. The weights use the Qwen Community License 1.0.
-
-Check the free disk space and memory first:
-
-```sh
-df -h .        # need 110 GB free here (the pack), plus 215 GB where the cache goes if you use step 6 as written
-free -g        # expect: total 120 or more
-```
-
-```sh
-PACK=4.05bpw_h6_ng6
-CKPT="$PWD/models/Qwen3.8-Flash-Next-exl3-$PACK"
-hf download turboderp/Qwen3.8-Flash-Next-exl3 --revision "$PACK" --local-dir "$CKPT"
-```
-
-The download is about 107 GB. Fallback: if it stops, run the same command again. It continues.
-Keep every file of the pack: the tokenizer files, all weight shards, `ngram_embedding.safetensors` and the MTP files.
-Do not change, move or download the pack again while the server runs: the engine reads the n-gram table from the file.
-
-`PACK` and `CKPT` exist only in this terminal. In a new terminal, run the first two lines again.
-
-**Check:**
-
-```sh
-ls "$CKPT"/ngram_embedding.safetensors "$CKPT"/config.json "$CKPT"/tokenizer.json
-du -sh --apparent-size "$CKPT"    # expect: 100G
-```
-
-## Step 6: start the server
-
-```sh
-mkdir -p ~/.cache/crucible/states
-CRUCIBLE_PLE_HOST=1 CRUCIBLE_COMPACT_STATE=1 CRUCIBLE_PLE_FETCH=1 \
-CRUCIBLE_DRAFT_HEAD=q2 CRUCIBLE_DRAFT_CHAIN=hc8,lead CRUCIBLE_PF_LAUNCH_ROWS=16384+128 \
-nohup build/crucible serve "$CKPT" --engine build/engine/crucible \
-  --streams 4 --ctx 262144 --prefill 4096 \
-  --conversation-cache-mib 9700 --host-reserve-mib 11264 \
-  --state-dir ~/.cache/crucible/states --state-disk-gib 200 \
-  --vision --clamp-max-tokens --default-thinking on --max-body-mib 16 \
-  > server.log 2>&1 &
-```
-
-The server is ready when `server.log` shows `Crucible is ready at http://127.0.0.1:8790`. The first start loads the
-weights and can take a few minutes. To stop the server, run `kill %1` in the same terminal. From another terminal, find its process ID with
-`pgrep -af 'crucible serve'` and stop it with `kill`.
-
-What each part does:
-
-| Part | Effect |
-|---|---|
-| `CRUCIBLE_PLE_HOST=1` | The n-gram table (39 GB) stays on the SSD. The engine reads the rows that it needs; the page cache keeps the frequent ones. |
-| `CRUCIBLE_COMPACT_STATE=1` `CRUCIBLE_PLE_FETCH=1` | Compact sequence storage, and read hints for the n-gram table. |
-| `CRUCIBLE_DRAFT_HEAD=q2` `CRUCIBLE_DRAFT_CHAIN=hc8,lead` | Faster drafts. They change the drafts only; the verify pass checks every draft. |
-| `CRUCIBLE_PF_LAUNCH_ROWS=16384+128` | Prefill launches of 16,384 rows. This is the engine default; it is named here to match the speed table. |
-| `--streams 4 --ctx 262144` | 4 sessions at the same time, each up to 262,144 tokens. |
-| `--conversation-cache-mib 9700` | Explicit budget for this configuration. The paged Qwen4 and Flash-Next pool can reuse prefixes with a separate host cache of 0 MiB. |
-| `--state-dir ... --state-disk-gib 200` | States that leave the memory cache go to the SSD (at most 200 GiB), also at a stop. The folder can be on any disk and holds only the states (rules: docs/CONVERSATION_CACHE.md, "Where the state folder can be"). A guard limits the writes to 300 GiB per day. |
-| `--vision` | Accepts images in requests. |
-| `--clamp-max-tokens` | Lowers `max_tokens` to the room that is left instead of refusing the request. |
-| `--default-thinking on` | The model thinks when a request does not say. This is the model's own default. |
-
-If the server stops with an out-of-memory message, lower `--streams` or `--ctx`. The server needs no key on
-`127.0.0.1`, and it has no TLS. Keep the default address, or read "Other machines and the API key" below
-([security](../SECURITY.md)). Use `--update-check` or `CRUCIBLE_UPDATE_CHECK=1` for [startup release checks](UPDATES.md).
-The default is off.
-
-**Check:**
-
-```sh
-grep -m1 'Crucible is ready at' server.log
-curl -sS http://127.0.0.1:8790/health    # expect: {"status": "ok"}
-```
+Point OpenAI-compatible clients at base URL `http://127.0.0.1:8790/v1`.
+Use the advertised model ID from `/v1/models` or an alias (`crucible`, `nemochonk`, `qwen4-prime`, `flash-next-ablit`).
+For a live multi-model gateway and dashboard, see [Kiln](https://github.com/jaedync/crucible-kiln).
 
 ## Run as a service
 
-The service is a systemd user unit. It runs the server as your user. It starts at boot and restarts after a fault.
-Use it instead of the manual start of step 6. If a server from step 6 runs, stop it first: two servers cannot use one port.
-Run the commands in the folder of the install (the folder `crucible` in your home folder after the one command, or the folder of step 3).
-
-Install it:
+Run `./crucible setup --service yes` inside `~/crucible` to save settings and install `crucible-server.service`.
+Use `./crucible service install` to install the unit from an existing setup configuration; it runs `./crucible doctor --for start` before launch.
 
 ```sh
-./crucible service install
-```
-
-The one command (with `--service yes`) does this for you. It also turns on linger (see "Start at boot").
-
-`./crucible service install` needs the configuration that `./crucible setup` writes. If you did the steps by hand and never ran `./crucible setup`, the command prints "No configuration yet. Run ./crucible setup first." Run `./crucible setup`, then run the install again.
-
-The command writes `~/.config/systemd/user/crucible-server.service`, enables it and starts it. It waits until the
-model is loaded. The first load takes a few minutes. Do not copy the unit file by hand.
-
-Before each start, the unit runs `./crucible doctor --for start`. If the GPU memory is in use or the port is busy,
-the check waits up to 2 minutes. If a setting is wrong (for example the model folder is missing), the start stops with
-a clear reason.
-
-Commands:
-
-```sh
-./crucible service status       # state, restarts, health, and why it is down
-./crucible service status --json
-./crucible service logs -f      # the journal of the unit
-./crucible service restart
+./crucible service status       # state, health, linger, and failure reason
+./crucible service logs -f      # follow journal output
+./crucible service restart      # restart after config changes
 ./crucible service stop
-./crucible service uninstall    # stops and removes the unit
+./crucible service uninstall    # stop and remove the unit file
 ```
 
-After 4 failed starts in 15 minutes, systemd stops the restarts. `service status` then names the failed check. Fix the
-cause, then run `./crucible service start`.
+`service install` turns on user linger so the service starts at boot. If the host refuses automatic linger, run `loginctl enable-linger "$USER"` (or with `sudo`).
 
-When the service is installed, `./crucible start` and `./crucible stop` use the service.
-
-### Start at boot
-
-A user service runs only while you are logged in, unless "linger" is on. `./crucible service install` (and the one
-command with `--service yes`) turns linger on if it is off. If linger is on already, it does nothing. Check it with
-`./crucible service status` (the line "Linger (start at boot)").
-
-If the system refuses it, the tool prints a line for you. You can also run this once yourself:
-
-```sh
-loginctl enable-linger "$USER"
-```
-
-If that is refused too, run `sudo loginctl enable-linger "$USER"`. The service command never runs `sudo`.
-`./crucible service uninstall` leaves linger on. To turn it off: `loginctl disable-linger`.
-
-### Remove Crucible
-
-To remove the service and the install folder, run this in the install folder:
+## Uninstall
 
 ```sh
 ./crucible uninstall --yes
 ```
 
-The model packs stay on the disk. This holds for every pack folder in the models folder (4.05 and 3.05), also
-when the models folder is inside the install folder. Add `--remove-models` to delete them too (about 107 GB for the
-4.05 pack).
+Uninstall removes the systemd unit, private ROCm runtime, and install folder.
+Checkpoints in the default or external Hugging Face cache (`~/.cache/huggingface/hub` outside the install folder) stay on disk.
+Add `--remove-models` to also delete legacy `models/` packs and setup-managed conversation caches.
 
-### Other machines and the API key
+## For an LLM agent
 
-On `127.0.0.1` the server needs no key. To reach it from other machines, see [Remote access](REMOTE_ACCESS.md).
-A server on another address needs an API key file. Setup makes it.
+- Run `./crucible doctor` first and act only on checks that fail.
+- Ask the user which model alias to install before downloading weights, then pass `--model ALIAS`.
+- Request user permission before running `sudo` (system ROCm packages or `usermod`).
+- Never edit kernel parameters, confirm setup's kernel prompt, or restart the host. Show the parameters and wait for the user to reboot.
+- When starting `./crucible serve` in the background, log output to a file and verify `GET http://127.0.0.1:8790/health` returns HTTP 200 with `"status":"ok"`.
 
-## Step 7: send a test request
+## More guides
 
-With the one command, setup has sent one test request already (the reply "Hello!" is in its output). Send yours as
-well to see the full reply.
-
-```sh
-curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"crucible","messages":[{"role":"user","content":"Say hello."}],"max_tokens":2048}'
-```
-
-**Check:** the reply is JSON, and `choices[0].message.content` holds a short answer. With thinking on, the reply
-also holds the model's reasoning. Use `--thinking-answer-room N` to reserve N tokens for the answer.
-
-To use Crucible from a client, set the base URL to `http://127.0.0.1:8790/v1`, the model to `crucible`, and any
-API key. More in [OpenAI clients](OPENAI_CLIENTS.md).
-
-To watch the engine live (requests, rates, memory, engine switch), see
-[Kiln](https://github.com/jaedync/crucible-kiln), a dashboard and OpenAI-compatible gateway for Crucible.
-
-The default prefill launch rows (`CRUCIBLE_PF_LAUNCH_ROWS=16384+128`) fit 4 sessions of 262K with `--vision` on the 4.05 pack (stage arena 2,174 MiB); `8192+128` uses 1,439 MiB and gives a slower cold prefill.
-
-## Option: a long context (YaRN)
-
-Setup offers three configurations by name. Each needs about the same GPU memory as the default.
-
-| Name | Command | Sessions |
-|---|---|---|
-| default | `./crucible setup` | 4 of 262,144 tokens |
-| long | `./crucible setup --layout long` | 1 of 524,288 tokens and 2 of 262,144 tokens |
-| two long | `./crucible setup --layout two-long` | 2 of 524,288 tokens |
-
-Above 262,144 tokens the engine uses YaRN. A request of 262,144 positions or fewer runs as in the default configuration.
-A long configuration keeps the conversation cache in memory only: setup sets no state folder, because the server refuses
-`--state-dir` with YaRN in this version. Do not give `--streams` or `--ctx` with `--layout long` or `--layout two-long`.
-To go back, run `./crucible setup --layout default`. When the service runs, setup restarts it with the new settings.
-You do not need to change `--max-body-mib`: the request size limit follows the context.
-
-By hand, start the server of step 6 with the flags of the configuration instead of `--streams 4 --ctx 262144`, and
-without `--state-dir` and `--state-disk-gib`:
-
-- long: `--streams 3 --ctx 524288 --short-streams 2 --short-ctx 262144`
-- two long: `--streams 2 --ctx 524288`
-
-## Option: the 3.05 bpw pack
-
-The 3.05 pack is about 85 GB and decodes faster, at a lower quality ([Quality](QUALITY.md)). Use
-`PACK=3.05bpw_h5_ng5` in step 5 (the `du` check then shows about 80G). Step 6 is the same for this pack.
-
-## Option: the 4.18 bpw pack
-
-The 4.18 pack has the quality of the 4.05 pack and reads 14% more bytes per token, so it decodes more slowly.
-It is about 122 GB and needs a 128 GB machine and 125 GB of free disk. Use `PACK=4.18bpw_h6_ng8` in step 5
-(the `du` check then shows about 114G). Step 6 is the same for this pack.
-
-## Option: the 16-bit n-gram table (experimental)
-
-The 4.05 pack stores its n-gram table at 6 bits. A 16-bit copy from the original weights gave a 5.7% lower
-KL divergence in our test. Decode speed changed between -1.3% (4 sessions) and +2.2% (code with speculation).
-
-- It costs a 104.3 GB download and 102.4 GB of disk (207 GB during the build). Put `--out` on a large SSD, not in
-  the repo folder.
-- Stop the server first: the build needs 15.6 GB of free memory and takes about 26 minutes.
-- The file does not fit in memory with the model, so the engine reads it from the SSD all the time.
-- The steps are in [NGRAM16](NGRAM16.md). Then add
-  `CRUCIBLE_PLE_BF16=/path/to/ngram16/ngram_embedding_bf16.safetensors` to the start command of step 6.
-- A start with this setting does not reuse the cached conversation states of a start without it.
-
-## When a step fails
-
-| Problem | What to do |
-|---|---|
-| `hipcc: not found` or no `gfx1151` in `rocminfo` | Step 1 is not complete. Check that `/opt/rocm/bin` exists, and that `groups` shows `render` and `video` (log in again after `usermod`). |
-| `make` stops with `argument facts drift` | Run `make SPLIT=0 && make crucible`. |
-| The server stops at start with an out-of-memory message | Do the check of step 2. Close other programs that use memory. Try `--streams 2` or `--ctx 131072`. |
-| The download stops | Run the same `hf download` command again. |
-| `Address already in use` | Another server uses port 8790. Stop it, or add `--port 8791`. |
-| `--state-dir` refuses the folder | See the rules in docs/CONVERSATION_CACHE.md ("Where the state folder can be"). The folder can be on any disk. Your home folder itself, a system folder and a folder that other users can write are refused. |
-| `"$CKPT"` is empty | You are in a new terminal. Run the `PACK=` and `CKPT=` lines of step 5 again. |
-
-Verified on Arch Linux with kernel 7.2 and ROCm 10.2. The commands of steps 3 to 7 match the configuration on the test machine. Please report a step that fails on your system as an issue.
+- [Build and test](BUILD.md): compile the C++/HIP plugins and Rust binary from source.
+- [Qwen 3.8 Flash Next](models/flash-next.md): EXL3 packs, YaRN `--layout` modes ([LONG_CONTEXT.md](LONG_CONTEXT.md)), and `--ngram16` ([NGRAM16.md](NGRAM16.md)).
+- [Prime mode](PRIME.md) · [Abliterated mode](ABLITERATED.md) · [Conversation cache](CONVERSATION_CACHE.md).
+- [OpenAI clients](OPENAI_CLIENTS.md) · [Remote access](REMOTE_ACCESS.md) · [Updates](UPDATES.md) · [Docker](DOCKER.md) · [Licenses](THIRD_PARTY.md).

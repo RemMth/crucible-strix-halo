@@ -75,6 +75,7 @@
 #include "layers/persistent_decode.h"
 #include "layers/persistent_gdn.h"
 #include "layers/ablation_device.h"
+#include "runtime/ablate_request.h"
 #include "layers/lm_head_lora_device.h"
 #include "layers/loop_adapter_device.h"
 #include "runtime/loop_request.h"
@@ -271,7 +272,7 @@ class Engine {
     if (!m_.native_fp8_bf16 && MoeSgCtlNeeded(moe_b128_)) {
       moe_sg_ctl_ = Zeros<unsigned>(MoeSgCtlWords(moe_capacity_));
       MoeSgCheckGrids(moe_b128_);  // every instance of the active mode now: a device with no room for the kernel stops at start-up, not at a first verify
-      if (moe_b128_ == kMoeB128Stage && (phase_routing_ || !MoeOverrideActive())) MoeSgStageCheckGrids();
+      if (moe_b128_ == kMoeB128Stage) MoeSgStageCheckGrids();
     }
 #ifdef QWEN4_MODEL_TARGET
     if (m_.native_fp8_bf16 || m_.mtp.L.moe.is_fp8) {
@@ -413,7 +414,8 @@ class Engine {
             }
             return true;
           }
-        });
+        },
+        [this](int dst_slot, int src_slot) { return CopyPagedSlotState(dst_slot, src_slot); });
     paged_kv_ctrl_ = std::make_unique<QsaUnifiedKvController>(*paged_kv_slab_, opts);
 
     for (int slot = 0; slot < opts.max_slots; ++slot) {
@@ -435,6 +437,38 @@ class Engine {
       WarmUp();
       paged_kv_slab_->BindSlotPages(0, {}, /*attach_overflow=*/false);
     }
+  }
+
+  // The state of `src_slot` outside the paged KV, for a sibling that goes on from the same row (QsaUnifiedKvController::
+  // ForkSlot). The bytes and the flags go verbatim: a lazy GDN scale stays lazy, so the first decode row of each slot
+  // materializes it as a cold run does. The raw ring holds the keys of the open 4-row group, which no page has yet.
+  // Every check comes before the first write. The copies run on the null stream, in order with the passes around them.
+  bool CopyPagedSlotState(int dst_slot, int src_slot) {
+    if (dst_slot == src_slot) return false;
+    SequenceState& dst = *sequences_.at(size_t(dst_slot));
+    const SequenceState& src = *sequences_.at(size_t(src_slot));
+    const auto rows = src.retained.Fields();
+    if (rows[0] != rows[1] || rows[0] != src.hist.size() || src.hist.empty() || src.rope_mode != dst.rope_mode ||
+        !src.borrowed_qsa_layers.empty() || !src.borrowed_gdn_layers.empty() || !dst.borrowed_qsa_layers.empty() ||
+        !dst.borrowed_gdn_layers.empty() || !src.FixedSlabBytes() || src.FixedSlabBytes() != dst.FixedSlabBytes())
+      return false;
+    std::vector<std::pair<float*, const float*>> rings;
+    for (const auto& [layer, cache] : src.qc) {
+      if (QsaUnifiedKvSlab::TrunkQsaIndex(layer) < 0) continue;
+      const auto found = dst.qc.find(layer);
+      if (found == dst.qc.end() || cache.raw_slots != kQsaRawSlots || found->second.raw_slots != kQsaRawSlots) return false;
+      rings.emplace_back(found->second.ik_raw, cache.ik_raw);
+    }
+    HIP_OK(hipMemcpyAsync(const_cast<uint8_t*>(dst.FixedSlabBase()), src.FixedSlabBase(), src.FixedSlabBytes(),
+                          hipMemcpyDeviceToDevice, 0));
+    for (const auto& [to, from] : rings)
+      HIP_OK(hipMemcpyAsync(to, from, size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float), hipMemcpyDeviceToDevice, 0));
+    dst.gdn_lazy = src.gdn_lazy;
+    dst.gdn_bf16 = src.gdn_bf16;
+    dst.gdn_bf16_unknown = src.gdn_bf16_unknown;
+    dst.hist = src.hist;
+    dst.retained = src.retained;
+    return true;
   }
 
   void RestorePagedPrefixState(int slot, std::span<const int> prefix_tokens) {
@@ -634,6 +668,7 @@ class Engine {
     dflash2_ = std::make_unique<qwen4::DFlash2Drafter>(dir, true, slots);
   }
   void DFlashStart(int slot, int prompt_end) { dflash2_->Reset(slot, prompt_end); }
+  bool DFlashExtend(int slot, int prompt_end, int live) { return dflash2_->ExtendWindow(slot, prompt_end, live); }
   bool HasDFlash2() const { return dflash2_ != nullptr; }
   void DFlashCommit(int pos0, int count, int row_offset = 0) {
     if (!dflash2_) return;
@@ -1199,10 +1234,17 @@ class Engine {
     int stream = 0;
     const int* tokens = nullptr;
     int rows = 0;
+    bool predict = true;
   };
+  int PhaseMoePrefillRows(int width) const {
+    if (prefill_rows_ <= 0) return 0;
+    return crucible::PhaseMoePrefillRowLimit(width, pf_launch_rows_, pf_moe_slots_, pf_moe_plain_slots_,
+                                             pf_moe_all_tile_, kPrefillMoeTileRows, prefill_rows_);
+  }
   bool CanPrefillBatch() const {
-    if (prefill_rows_ < 64 || abl_request_ || route_dump_ || interleave_check_ ||
-        crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
+    if (prefill_rows_ < 64 ||
+        !crucible::PrefillBatchAllowedByAddons(abl_y_ != nullptr, abl_request_, loop_loaded_, loop_request_) ||
+        route_dump_ || interleave_check_ || crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
       return false;
     return true;
   }
@@ -1223,7 +1265,7 @@ class Engine {
   void CopyPrefillStacks(float* dst, int first, int rows) const {
     if (first < 0 || rows < 1 || first + rows > last_prefill_rows_) std::abort();
     const int ldh = PrefillHStride(last_prefill_rows_);
-    if (UseFp16PrefillH(last_prefill_rows_)) {
+    if (last_prefill_h_fp16_) {
       Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, rows), 256>>>(
           PrefillHFp16(last_prefill_rows_, first), ldh, dst, kWide, rows);
       return;
@@ -1695,13 +1737,16 @@ class Engine {
         (size_t)MoeExpertJobs(kPackedRows, moe_capacity_) * kMaxRows * (2 * kMoeInter + kHidden);
     in.decode_partial = std::max(kPartial, moe_decode_partial);
     in.unfused = crucible::SwitchText("CRUCIBLE_PF_TILES") != nullptr;
-    in.moe_all_tile = (phase_routing_ || !MoeOverrideActive()) && MoeAllTile();
+    in.moe_all_tile = MoeAllTile();
     in.moe_slots = (size_t)moe_slots_;
     in.phase_capacity = phase_routing_ ? moe_capacity_ : 0;
     partial_capacity_ = crucible::StagePartialFloats(in);
     partial_plan_floats_ = crucible::StagePlanFloats(in);
     const crucible::AttentionPlan ap = crucible::PlanAttention(in);
     const crucible::MoePlan mp = crucible::PlanMoe(in);
+    pf_moe_slots_ = mp.slots;
+    pf_moe_plain_slots_ = mp.plain_slots;
+    pf_moe_all_tile_ = in.moe_all_tile;
     constexpr bool shared = true;
     const StageLayout layout = StageArenaLayout(ap.bytes, mp.bytes, shared);
     char* arena = Scratch<char>(layout.bytes);
@@ -2669,24 +2714,35 @@ class Engine {
     if (loop_active_passes_ > 0 && li < kLayers)
       LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
     if (sg_stage) {
-      MoeSgStage(L, G, R);
-      Mark("moe_gateup");
+      if (const float* ab = AblMlp(li)) {
+        MoeSgStage(L, G, R, true, AblMoeExt(li));
+        Mark("moe_gateup");
+        AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
+        Mark("moe_combine");
+      } else {
+        MoeSgStage(L, G, R, false, false);
+        Mark("moe_gateup");
+      }
       return;
     }
     if (stage) {
-      MoeStage(L, G);
+      const float* ab = AblMlp(li);
+      MoeStage(L, G, ab != nullptr, ab && AblMoeExt(li));
       Mark("moe_gateup");
+      if (ab) { AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R); Mark("moe_combine"); }
       return;
     }
     const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
 #ifdef QWEN4_MODEL_TARGET
-    if (L.moe.is_fp8 && !MoeOverrideActive() && !route_dump_ && !ecount_ && !sh_lora && R == 1) {
-      qwen4::Fp8MoeRouteAndUniqueKernel<<<1, kExperts>>>(rlog_, 1, sel_moe_, wts_, fp8_u_exp_, fp8_u_off_, fp8_u_rows_,
-                                                         fp8_slot_map_, fp8_num_unique_);
+#if !(CRUCIBLE_DEBUG_NONFINITE & 1)
+    if (L.moe.is_fp8 && !route_dump_ && !ecount_ && !sh_lora && R == 1) {
+      qwen4::LaunchFp8MoeRouteAndUniqueSingleRow(MoeOverrideActive(), moe_top_k_, moe_alpha_norm_, rlog_, sel_moe_,
+                                                 wts_, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_slot_map_, fp8_num_unique_);
       Mark("moe_route");
       MoeRows(li, L, G, 1, false, true);
       return;
     }
+#endif
 #endif
     if (!MoeOverrideActive()) MoeRouteKernel<<<R, kExperts>>>(rlog_, sel_moe_, wts_);
     else MoeRouteDynKernel<<<R, kExperts>>>(rlog_, sel_moe_, wts_, moe_top_k_, moe_alpha_norm_ ? 1 : 0);
@@ -2716,8 +2772,8 @@ class Engine {
       const int max_u = std::min(R * moe_top_k_, kExperts);
       qwen4::LaunchFp8MoeDecode(L.moe.d_fp8_experts, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_num_unique_, x_,
                                 fp8_moe_mid_, fp8_moe_dn_, max_u, R);
-      if (R > kMaxRows || MoeOverrideActive()) {
-        // Packed verify (R = 9..16) or runtime top_k override: shared sg+su+sd then combine.
+      if (R > kMaxRows) {
+        // Packed verify (R = 9..32): shared sg+su+sd then combine.
         if (L.moe.sg.huff.Valid() || L.moe.su.huff.Valid()) {
           qwen4::LaunchBf16LinearView(L.moe.sg.bf16, L.moe.sg.huff, kMoeInter, kHidden, x_, kHidden, fp8_sh_g_,
                                       kMoeInter, nullptr, R, false, false);
@@ -2725,13 +2781,11 @@ class Engine {
                                       kMoeInter, nullptr, R, false, false);
           qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
                                                                             (size_t)R * kMoeInter);
-        } else if (R > kMaxRows) {
+        } else {
           qwen4::LaunchBf16FusedProj2Split4(L.moe.sg.bf16, kMoeInter, fp8_sh_g_, L.moe.su.bf16, kMoeInter, fp8_sh_u_,
                                             x_, kHidden, R);
           qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
                                                                             (size_t)R * kMoeInter);
-        } else {
-          qwen4::LaunchBf16GateUpSwiglu(L.moe.sg.bf16, L.moe.su.bf16, kMoeInter, x_, kHidden, fp8_sh_g_, kMoeInter, R);
         }
         qwen4::LaunchBf16LinearView(L.moe.sd.bf16, L.moe.sd.huff, kHidden, kMoeInter, fp8_sh_g_, kMoeInter, fp8_sh_dn_,
                                     kHidden, nullptr, R, false, false);
@@ -2769,11 +2823,11 @@ class Engine {
       if (const float* ab = AblMlp(li)) {
         qwen4::LaunchFp8MoeSharedDownCombineView(L.moe.sd.bf16, L.moe.sd.huff, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_,
                                                  wts_, nullptr, abl_y_, kHidden, R, true,
-                                                 AblMoeExt(li) ? abl_ys_ : nullptr);
+                                                 AblMoeExt(li) ? abl_ys_ : nullptr, nullptr, moe_top_k_);
         AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
       } else {
         qwen4::LaunchFp8MoeSharedDownCombineView(L.moe.sd.bf16, L.moe.sd.huff, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_,
-                                                 wts_, post_, H_, kWide, R, false);
+                                                 wts_, post_, H_, kWide, R, false, nullptr, nullptr, moe_top_k_);
       }
       Mark("moe_combine");
       return;
@@ -2833,9 +2887,9 @@ class Engine {
 #endif
   }
 
-  // Unified fused-stage stream-grid MoE for R = 1..kMoeSgStageMaxR (1..5 Flash-Next, 1..4 Qwen4; CRUCIBLE_MOE_B128=13).
+  // Unified fused-stage stream-grid MoE for R = 1..kMoeSgStageMaxR (1..5 Flash-Next, 1..4 Qwen4; CRUCIBLE_MOE_B128=13),
+  // plus R = 1 DynK = true under -prime / CRUCIBLE_MOE_TOP_K overrides.
   bool MoeSgStageOn(int li, int R, const LayerGroups& G) const {
-    if (MoeOverrideActive()) return false;
 #if CRUCIBLE_DEBUG_NONFINITE & 1
     constexpr bool kDebugNonfinite = true;
 #else
@@ -2846,7 +2900,7 @@ class Engine {
     return G.moe_uniform_k && G.kr == G.kr_dn &&
            MoeSgStageEligible(moe_b128_, R, G.kr, G.ks, G.gu.cache, m_.native_fp8_bf16, layer_fp8,
                               route_dump_ != nullptr, ecount_ != nullptr, AblMlp(li) != nullptr,
-                              loop_active_passes_ > 0, kDebugNonfinite, G.kr_dn);
+                              loop_active_passes_ > 0, kDebugNonfinite, G.kr_dn, MoeOverrideActive());
   }
 
   // Unfused stream-grid MoE (R = 2..32): requires uniform routed widths (kr == kr_dn) so split-routed layers
@@ -2857,13 +2911,16 @@ class Engine {
            MoeSgModeSupportsWidths(moe_b128_, G.kr, G.kr_dn, G.ks);
   }
 
-  void MoeSgStage(const Layer& L, const LayerGroups& G, int R) {
-    const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts, post_, H_, moe_sg_ctl_};
+  void MoeSgStage(const Layer& L, const LayerGroups& G, int R, bool ablate_store_y = false, bool ablate_ext = false) {
+    const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts, ablate_store_y ? nullptr : post_,
+                           ablate_store_y ? abl_y_ : H_, moe_sg_ctl_, ablate_ext ? abl_ys_ : nullptr,
+                           ablate_ext ? wts_ : nullptr, moe_top_k_, moe_alpha_norm_ ? 1 : 0};
 #ifdef MODULAR_BUILD
     LaunchMoeSgStageModeModular(R, moe_b128_, G.kr, G.ks, a);
 #else
     switch (R) {
-      case 1: MoeSgStageDispatchWidths<1>(moe_b128_, G.kr, G.ks, a); break;
+      case 1: MoeOverrideActive() ? MoeSgStageDispatchWidths<1, 0, true>(moe_b128_, G.kr, G.ks, a)
+                                  : MoeSgStageDispatchWidths<1, 0, false>(moe_b128_, G.kr, G.ks, a); break;
       case 2: MoeSgStageDispatchWidths<2>(moe_b128_, G.kr, G.ks, a); break;
       case 3: MoeSgStageDispatchWidths<3>(moe_b128_, G.kr, G.ks, a); break;
       case 4: MoeSgStageDispatchWidths<4>(moe_b128_, G.kr, G.ks, a); break;
@@ -2873,30 +2930,25 @@ class Engine {
       static_assert(kMoeSgStageMaxR == 5);
       case 5: MoeSgStageDispatchWidths<5>(moe_b128_, G.kr, G.ks, a); break;
 #endif
-      default:
-        std::fprintf(stderr, "internal error: MoeSgStage invalid R=%d (max %d)\n", R, kMoeSgStageMaxR);
-        std::abort();
+      default: std::fprintf(stderr, "internal error: MoeSgStage invalid R=%d (max %d)\n", R, kMoeSgStageMaxR); std::abort();
     }
 #endif
   }
 
-  // The route, map, input transform and combine inside the expert launch (moe_stage.h). The route dump, the
-  // expert counts and the ablation read or replace the separate kernels' outputs, so they keep them.
+  // The route, map, input transform and combine inside the expert launch (moe_stage.h).
   bool MoeStageOn(int li, int R) const {
     if (MoeOverrideActive()) return false;
 #if CRUCIBLE_DEBUG_NONFINITE & 1
     return false;  // the probes sit in MoeRouteKernel
 #endif
     const bool layer_fp8 = li == kLayers ? m_.mtp.L.moe.is_fp8 : m_.L[li].moe.is_fp8;
-    return !m_.native_fp8_bf16 && !layer_fp8 && R == 1 && !route_dump_ && !ecount_ && !AblMlp(li) &&
-           loop_active_passes_ == 0;
+    return !m_.native_fp8_bf16 && !layer_fp8 && R == 1 && !route_dump_ && !ecount_ && loop_active_passes_ == 0;
   }
 
-  // 8-block gate/up items (G.d_gu8). Only the cache policy of the tuned row policy (4) has instances; another
-  // policy keeps the separate kernels.
-  void MoeStage(const Layer& L, const LayerGroups& G) {
-    const MoeStageArgs a{G.gu.d_jobs, G.d_gu8, G.n_gu8, G.dn.d_jobs, G.dn.d_items, G.dn.nitems,
-                         rlog_, L.moe.d_experts, post_, H_, moe_sync_};
+  void MoeStage(const Layer& L, const LayerGroups& G, bool ablate_store_y = false, bool ablate_ext = false) {
+    const MoeStageArgs a{G.gu.d_jobs, G.d_gu8, G.n_gu8, G.dn.d_jobs, G.dn.d_items, G.dn.nitems, rlog_, L.moe.d_experts,
+                         ablate_store_y ? nullptr : post_, ablate_store_y ? abl_y_ : H_, moe_sync_,
+                         ablate_ext ? abl_ys_ : nullptr, ablate_ext ? wts_ : nullptr};
     const int grid = G.n_gu8 + G.dn.nitems;
 #ifdef MODULAR_BUILD
     LaunchMoeStageModular(G.kr, grid, MoeFusedLds(1, 0, G.gu.lds, G.dn.lds), a);
@@ -2976,7 +3028,7 @@ class Engine {
                              G.dn.d_jobs, G.dn.d_items, G.dn.nitems, moe_done_);
           return;
         }
-        if (moe_b128_ == 1 || (MoeOverrideActive() && pass_rows == 1)) {
+        if (MoeNarrowUsesB64(moe_b128_, pass_rows)) {
           hipLaunchKernelGGL((MoeQ4Kernel<R, 4, 8, 1>), dim3(G.gu.nitems + G.dn.nitems), dim3(256),
                              MoeFusedLds(R, 0, G.gu.lds, G.dn.lds), 0, G.gu.d_jobs, G.gu.d_items, G.gu.nitems,
                              G.dn.d_jobs, G.dn.d_items, G.dn.nitems, moe_done_);
@@ -4197,7 +4249,7 @@ class Engine {
   static std::vector<int> MoeLayerWidths(const Layer& L);
   int ChoosePrefillRows(int requested);
   void InitPrefill();
-  const PrefillPlans& PrefillPlansFor(int R);
+  const PrefillPlans& PrefillPlansFor(int R, bool h_fp16);
   void FreePrefillPlans(bool oldest_only);
   void PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, int pos0, bool cache_only = false,
                     int first = 0);
@@ -4205,7 +4257,7 @@ class Engine {
   void PleBatch(const std::vector<PrefillSpan>& spans, const std::vector<int>& offsets, const std::vector<int>& pos0s,
                 int R, float* H, int ldh);
   void PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, const std::vector<PrefillSpan>& spans,
-                         const std::vector<int>& offsets, const std::vector<int>& pos0s, int R);
+                         const std::vector<int>& offsets, const std::vector<int>& pos0s, int R, bool all_ablated);
   bool PrefillPrunes(int R, bool predict, int keep, const std::string& dump) const;
   int PrefillFirstRow(int R, bool predict, int keep, const std::string& dump) const;
   void CheckChunk(int pos0, int R, bool predict);
@@ -4304,8 +4356,9 @@ class Engine {
   bool pf_join_set_ = false;
   std::vector<char> pf_cut_done_;
   size_t xh_capacity_, partial_capacity_, partial_plan_floats_ = 0;  // floats; the plan size is the old partial size
-  // Budget: 1 GiB and 16 entries, or one oversized custom plan. Scratch is separate.
-  std::map<int,std::pair<uint64_t,std::unique_ptr<PrefillPlans>>> prefill_plans_;
+  // Budget: 1 GiB and 16 entries, or one oversized custom plan. Keyed by {rows, h_fp16} so
+  // --ablate-mode request keeps FP16 residual plans for stock prompts and FP32 plans for ablated prompts.
+  std::map<std::pair<int, bool>, std::pair<uint64_t, std::unique_ptr<PrefillPlans>>> prefill_plans_;
   size_t prefill_plan_bytes_ = 0;
   float* dump_pack_ = nullptr;  // --dump staging for strided bulk H; debug only, never freed
   size_t dump_pack_floats_ = 0;
@@ -4316,6 +4369,9 @@ class Engine {
   unsigned long long* pf_gdn_prog_=nullptr;
   unsigned pf_gdn_gen_=0;
   PrefillMoe pf_moe_{};
+  size_t pf_moe_slots_ = 0;
+  size_t pf_moe_plain_slots_ = 0;
+  bool pf_moe_all_tile_ = false;
   Group pf_head_;
   float *pf_ab_, *pf_y_, *pf_context_;
   __half *pf_qhi_, *pf_qlo_, *pf_thi_, *pf_tlo_;
@@ -4338,21 +4394,37 @@ class Engine {
   float* pf_H_ = nullptr;
   int pf_hstride_ = kWide;
   bool pf_pad_h_ = false;      // pf_H_ exists (CRUCIBLE_PF_PAD_H), so H_ holds only kPackedRows rows
-  bool pf_h_fp16_ = false;     // Qwen4 !NumericsExact(): store bulk prefill pf_H_ as FP16 uint16_t inside pf_H_ storage
+  bool pf_h_fp16_ = false;     // !NumericsExact(): store stock bulk prefill pf_H_ as FP16 uint16_t inside pf_H_ storage
+  bool pf_pass_h_fp16_ = false;
   // RAII guard separating bulk prefill passes from single-stream/packed decode passes (R = 9..16),
   // safe across interleaved decode calls inside Prefill.
   struct InPrefillScope {
     bool& flag;
-    bool prev;
-    InPrefillScope(bool& f, bool v) : flag(f), prev(f) { flag = v; }
-    ~InPrefillScope() { flag = prev; }
+    bool* h_fp16 = nullptr;
+    bool prev_flag;
+    bool prev_h_fp16 = false;
+    InPrefillScope(bool& f, bool v) : flag(f), prev_flag(f) { flag = v; }
+    InPrefillScope(bool& f, bool v, bool& h, bool hv)
+        : flag(f), h_fp16(&h), prev_flag(f), prev_h_fp16(h) {
+      flag = v;
+      h = hv;
+    }
+    ~InPrefillScope() {
+      flag = prev_flag;
+      if (h_fp16) *h_fp16 = prev_h_fp16;
+    }
   };
   bool in_prefill_ = false;
   int last_prefill_rows_ = 0;  // rows of the last Prefill call, for CopyPrefillStacks
+  bool last_prefill_h_fp16_ = false;
   float* PrefillH(int R) const { return R > kMaxRows && pf_H_ ? pf_H_ : H_; }
   int PrefillHStride(int R) const { return R > kMaxRows && pf_H_ ? pf_hstride_ : kWide; }
+  bool CanUseFp16PrefillH(int R, bool pass_ablated) const {
+    return pf_h_fp16_ && crucible::PrefillFp16ResidualAllowed(abl_y_ != nullptr, abl_request_, pass_ablated) &&
+           R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
+  }
   bool UseFp16PrefillH(int R) const {
-    return pf_h_fp16_ && R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
+    return pf_pass_h_fp16_ && R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
   }
   float* PrefillHAt(int shape_rows, int row_offset) const {
     if (UseFp16PrefillH(shape_rows))
@@ -4421,16 +4493,8 @@ class Engine {
   // m_.native_fp8_bf16. Auto enables BF16 ik_pool on EXL3 checkpoints while keeping FP32 on FP8 checkpoints.
   bool qsa_pool_bf16_ = false;
   int qsa_kv_layout_ = kQsaKvLayoutFp16;
-  // CRUCIBLE_SPEC_SPAN (runtime/spec_span.h): rows of one single-session verify span, and the pending GDN rows per head
-  // of every sequence (16 with a span). GdnVerifyKernel keeps the 8-row stride, so the two switches do not combine.
-  const int span_rows_ = [] {
-    const int n = SpecSpanRows();
-    if (n > kMaxRows && GdnVerifyMinRows() > 0) {
-      crucible::SwitchFatal("CRUCIBLE_SPEC_SPAN above 8 needs CRUCIBLE_GDN_VERIFY=0");
-    }
-    return n;
-  }();
-  const int pend_rows_ = SpecPendRows(span_rows_);
+  // CRUCIBLE_SPEC_SPAN (runtime/spec_span.h): rows of one single-session verify span.
+  const int span_rows_ = SpecSpanRows();
   RingMode ring_mode_ = [] {
     const char* v = crucible::SwitchText("CRUCIBLE_DECODE_RING");
     if (v && std::string(v) == "0") return kRingOff;

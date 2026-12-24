@@ -1,6 +1,7 @@
 //! A GLM or Nano snapshot becomes visible when the producer completes a pass. Defer the
 //! consumer's open, not a slot: its ordinary cache lookup then sees the completed frontier.
 use super::batch::Batch;
+use super::family_policy::PrefixAdmissionKind;
 use super::job::SchedJob;
 use super::lines::int_of;
 use crucible_chat::Value;
@@ -79,14 +80,16 @@ impl Batch {
         let Some(grid) = self.prefix_grid else { return (0, None) };
         let Some(ids) = text(job) else { return (0, None) };
         let prefix = int_of(job.payload.fields.get("cache_prefix_tokens")).filter(|n| *n > 0);
-        let arch = self.shared.config().model.arch.clone();
-        if arch == "nemochonk" {
+        let admission = self.shared.config().policy().prefix_admission;
+        if admission == PrefixAdmissionKind::HostBoundaryOnly {
             // Only the explicit system/tools boundary is available while the producer is busy.
             // A short settings header costs less than a pass. Do not serialize unrelated prompts on it.
-            let cut = prefix.filter(|&n| n >= 256 && n as usize <= ids.len()).unwrap_or(0);
+            let shared = int_of(job.payload.fields.get("shared_prefix_tokens")).filter(|n| *n > 0);
+            let floor = 256.max(self.prefix_min_cut as i64);
+            let cut = shared.filter(|&n| n >= floor && n as usize <= ids.len()).unwrap_or(0);
             return (cut as usize, None);
         }
-        let paged_qwen4 = grid >= 64 && matches!(arch.as_str(), "qwen4_moe" | "qwen4_exp" | "qwen4_dense");
+        let paged_qwen4 = grid >= 64 && admission == PrefixAdmissionKind::PagedQsa;
         if paged_qwen4 && job.payload.fields.get("exact").is_some_and(Value::truthy) {
             return (0, None);
         }
@@ -106,7 +109,11 @@ impl Batch {
         let marked = int_of(job.payload.fields.get("shared_prefix_tokens"))
             .filter(|&n| n > 0)
             .map_or(0, |n| stable.min(n as usize) / grid * grid);
-        let cut = self.waiting.iter().map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
+        // Siblings that cannot fork read this prefix after the leader's prompt. A fork copies the slot, and a cut would
+        // only change the prefill chunks of the leader.
+        let siblings = self.siblings.iter().filter(|s| !s.leader().is_some_and(|leader| self.forks(&leader)));
+        let peers = self.waiting.iter().chain(siblings);
+        let cut = peers.map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
         if cut > marked {
             if cut >= self.prefix_min_cut {
                 (cut, Some(cut))
@@ -125,7 +132,7 @@ impl Batch {
     pub(super) fn wait_for_prefix(&mut self, job: &Arc<SchedJob>) -> bool {
         let Some(grid) = self.prefix_grid else { return false };
         if grid >= 64
-            && matches!(self.shared.config().model.arch.as_str(), "qwen4_moe" | "qwen4_exp" | "qwen4_dense")
+            && self.shared.config().policy().prefix_admission == PrefixAdmissionKind::PagedQsa
             && job.payload.fields.get("exact").is_some_and(Value::truthy)
         {
             return false;
@@ -242,6 +249,11 @@ mod tests {
         let malformed = make(14, Some(5), Some(2));
         assert_eq!(common_rows(&stock, &malformed, 4, 2), 0);
         assert_ne!(Batch::job_session_key(&stock), Batch::job_session_key(&malformed));
+
+        // Router-bias resumed prompt without think_moe_top_k (think_moe_start < prompt_len) stays isolated too.
+        let bias_resumed = make(0, Some(3), Some(4));
+        assert_eq!(common_rows(&stock, &bias_resumed, 4, 2), 0);
+        assert_ne!(Batch::job_session_key(&stock), Batch::job_session_key(&bias_resumed));
     }
 
     #[test]

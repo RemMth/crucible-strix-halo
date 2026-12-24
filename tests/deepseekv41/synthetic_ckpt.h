@@ -50,8 +50,20 @@ struct SyntheticCkptOptions {
   bool vision_model_prefix = false;     // emit model.vision.* / model.aligner.* / model.image_*
   bool vision_distinct_bias_vl = false; // give gate.bias_vl a strong opposite bias from gate.bias
   int vision_k = 6;
+  bool keep_all_drafts = false;  // zero confidence weights: each draft has confidence 0.5, the default limit
   uint32_t seed = 20261214u;
 };
+
+// The serve command that installs the identity Engram map. A plugin has its own copy of EngramIdentityMapForTest, so a
+// dlopen test sends the map as the server does.
+inline std::string IdentityEngramMapCommand(const DeepseekV41Config& cfg) {
+  std::string cmd = R"({"op":"set_engram_token_map","ids":[)";
+  for (int i = 0; i < cfg.geom.vocab_size; ++i) {
+    if (i) cmd += ',';
+    cmd += std::to_string(i % std::max(1, cfg.geom.engram_compressed_vocab_size));
+  }
+  return cmd + "]}";
+}
 
 inline void WriteSafetensorsFile(const std::filesystem::path& path, const std::vector<RawTensor>& tensors) {
   std::string hdr = "{";
@@ -537,7 +549,8 @@ inline void BuildSyntheticCheckpoint(const std::filesystem::path& dir, const Syn
     s5.push_back({last_mp + ".markov_head.markov_w1.weight", "BF16", {kVocab, kMarkovRank},
                   PackBf16(RandNormal(rng, static_cast<size_t>(kVocab * kMarkovRank), 0.1f))});
     AppendLinear(s5, rng, last_mp + ".markov_head.markov_w2", kVocab, kMarkovRank, false, 0, 0.08f);
-    AppendLinear(s5, rng, last_mp + ".confidence_head.proj", 1, kHidden + kMarkovRank, false, 0, 0.05f);
+    AppendLinear(s5, rng, last_mp + ".confidence_head.proj", 1, kHidden + kMarkovRank, false, 0,
+                 opt.keep_all_drafts ? 0.0f : 0.05f);
     emit_shard("model-00005-of-00005.safetensors", s5);
   }
 

@@ -50,7 +50,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   }
   // A zero-width main range leaves only logits and the optional shortcut in the stock grid.
   static_assert(trunk::kGdpStride==kernels::kGdpInput);
-  auto project=[&] { gpu::ProjectInput<4,5>(grid,m); };
+  auto project=[&] { gpu::ProjectInput<4,8>(grid,m); };
   if (w.sidecar.q && m==1) {
     w.sidecar.Launch<1>(a_->x,a_->expert_mid,nullptr,gpu::GdpExtras{grid});
   } else if (w.sidecar.q) {
@@ -60,9 +60,33 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
                       kernels::kGdpOutput,true};
   const kernels::GdpState live_base{reinterpret_cast<float*>(slot_->live.Data()),nullptr};
   const kernels::GdpState saved_base{reinterpret_cast<float*>(slot_->saved.Data()),nullptr};
-  // ProjectInput also produced gate and down for variable-width routes.
-  // Their W1 must wait for the full permutation, not the ten-rank ScanRoute.
-  if (!next || Routed()) {
+  if (dflash_wide_verify_) {
+    dflash2_gpu::LaunchWideGdpScan(m, w.params, io, reinterpret_cast<float*>(slot_->live.Data()),
+                                   dflash_gpu_->WideGdpSaved(), layer, dflash_wide_fork_, nullptr);
+    if (!next) return Bf(a_->update, a_->heads, w.out, m, kWidth, 1536);
+    if (DynamicRouted(m)) {
+      const auto plan = MakeFusedPlan(m, next);
+      const auto scratch = RoutedScratch();
+      kernels::routed::Route<<<m, kExperts>>>(plan, {a_->indices, a_->weights, a_->routing, next->bias},
+                                              scratch.slot_row, a_->down);
+      HIP_OK(hipGetLastError());
+      MaybeSkipDecodeExperts(plan);
+      const gpu::Projection wo = w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8, a_->update};
+      sidecar_.WithProjection(w.out.sidecar, a_->heads, a_->update, m, [&] {
+        gpu::ProjectRoutedW1<6>(next->table, a_->indices, scratch, plan.Slots(), a_->down, a_->expert_mid, wo,
+                                a_->heads, m);
+      });
+      return;
+    }
+    gpu::RouteAndPrepare(a_->indices, a_->weights, a_->routing, UniformBiasPtr(*next, m), a_->down, m);
+    MaybeSkipDecodeExperts(m);
+    sidecar_.WithProjection(w.out.sidecar, a_->heads, a_->update, m, [&] {
+      gpu::ProjectExperts<6, false>({next->table, a_->indices, a_->down, a_->expert_mid, &a_->gpu},
+                                    {w.out.q8, a_->update}, a_->heads, m);
+    });
+    return;
+  }
+  if (!next) {
     if (pass_) RunRecurrent(io,w.params,layer);
     else if (fork_.Branched()) {
       kernels::gdp_detail::scan<512,true,false,true,true><<<kernels::kGdpHeads,512>>>(
@@ -79,19 +103,34 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     }
     return Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
   }
-  const gpu::Routing route{{a_->indices,a_->weights,a_->routing,next->bias},a_->down};
   const dim3 blocks(kernels::kGdpHeads+m,pass_ ? pass_->sequences : 1);
-  auto launch=[&]<bool Batch,bool Save,bool Tree=false>() {
-    gpu::ScanRoute<Save,Batch,Tree,true><<<blocks,512>>>(m,w.params,io,live_base,saved_base,
-                                              Batch ? DevicePass()->gdp : nullptr,layer,route,fork_,slot_->gdp_map);
-    HIP_OK(hipGetLastError());
+  auto run_scan=[&](auto route) {
+    using RouteArg=decltype(route);
+    auto launch=[&]<bool Batch,bool Save,bool Tree=false>() {
+      gpu::ScanRoute<Save,Batch,Tree,true,RouteArg><<<blocks,512>>>(m,w.params,io,live_base,saved_base,
+                                                Batch ? DevicePass()->gdp : nullptr,layer,route,fork_,slot_->gdp_map);
+      HIP_OK(hipGetLastError());
+    };
+    if (pass_) {
+      if (pass_->verify) launch.template operator()<true,true>();
+      else launch.template operator()<true,false>();
+    } else if (fork_.Branched()) launch.template operator()<false,true,true>();
+    else if (verifying_) launch.template operator()<false,true>();
+    else launch.template operator()<false,false>();
   };
-  if (pass_) {
-    if (pass_->verify) launch.template operator()<true,true>();
-    else launch.template operator()<true,false>();
-  } else if (fork_.Branched()) launch.template operator()<false,true,true>();
-  else if (verifying_) launch.template operator()<false,true>();
-  else launch.template operator()<false,false>();
+  if (DynamicRouted(m)) {
+    const auto plan=MakeFusedPlan(m,next);
+    const auto scratch=RoutedScratch();
+    run_scan(gpu::DynamicRouting{plan,{a_->indices,a_->weights,a_->routing,next->bias},scratch.slot_row,a_->down});
+    MaybeSkipDecodeExperts(plan);
+    const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
+    sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
+      gpu::ProjectRoutedW1<6>(next->table,a_->indices,scratch,plan.Slots(),a_->down,a_->expert_mid,wo,a_->heads,m);
+    });
+    return;
+  }
+  run_scan(gpu::Routing{{a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m)},a_->down});
+  MaybeSkipDecodeExperts(m);
   sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
     gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                  {w.out.q8,a_->update},a_->heads,m);
@@ -104,17 +143,19 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
   static_assert(gpu::kFusedRows*kInner<=kExactChunk*9216);
   auto* shared=a_->k;
   auto* packed=Bits==5 && m>6 && !w.shared.w2.sidecar ? reinterpret_cast<uint16_t*>(a_->mid) : nullptr;
-  if (!Draft && Routed()) {
-    // Variable-width experts use expert_mid and expert_out, not x or k.
-    // Wait for both streams before the in-place activation.
+  if constexpr (!Draft) {
+    if (RouteDumpActive()) DumpGpuIndices(w.moe_index,m,DynamicRouted(m));
+  }
+  if (!Draft && DynamicRouted(m)) {
+    // Routed W1 already ran during the preceding w.out and WideDecode prepared expert_mid.
     static_assert(gpu::kFusedRows<=kernels::routed::kSharedRows);
-    if (m==1 || w.shared.w1.sidecar) {
-      if (!w.shared.w1.sidecar) Mx(shared,a_->x,w.shared.w1,m);
-      sidecar_.WithProjection(w.shared.w1.sidecar,a_->x,shared,m,[&] { RoutedMixture(w,m); });
-      const int count=m*kInner;
-      kernels::linear::InputKernel<true><<<count/256,256>>>(shared,shared,count,true);
-      HIP_OK(hipGetLastError());
-    } else RoutedMixture(w,m,{w.shared.w1.q8,a_->x,shared,packed});
+    const auto plan=MakeFusedPlan(m);
+    const gpu::Projection sh=w.shared.w1.sidecar ? gpu::Projection{} : gpu::Projection{w.shared.w1.q8,shared};
+    sidecar_.WithProjection(w.shared.w1.sidecar,a_->x,shared,m,[&] {
+      gpu::ProjectRoutedW2<Bits>(w.table,a_->indices,RoutedScratch(),plan.Slots(),
+                                 a_->expert_mid,a_->gpu.expert_out,sh,a_->x,packed,m,&a_->gpu);
+    });
+    HIP_OK(kernels::routed::LaunchMixNorm(plan,a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,shared,packed));
   } else {
     sidecar_.WithProjection(w.shared.w1.sidecar,a_->x,shared,m,[&] {
       gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},
@@ -170,5 +211,34 @@ inline void Network::DecodeDraft(gpu::DraftSource src,int m,int pos,float* out) 
   gpu::DraftResidual(a_->residual,a_->update,nullptr,plan_.ffn_norm,a_->x,a_->expert_mid,m);
   DecodeMixture<4,true>(plan_.draft_experts,m);
   gpu::DraftResidual(a_->residual,a_->update,a_->routed,plan_.final_norm,out,nullptr,m);
+}
+
+inline void Network::Teach(std::span<const int> tokens, int pos, bool use_anchor) {
+  // Only the draft KV and index keys survive teacher forcing. Skip attention
+  // readout and the draft FFN, and project all committed predecessors together.
+  const int m = int(tokens.size());
+  if (!m) return;
+  if (FuseDecode(m)) {
+    if (m>1) Buffer::Upload(a_->gpu.tokens,tokens.data(),tokens.size_bytes());
+    gpu::DraftSource src{m>1 ? plan_.embedding : Embedding(tokens[0]),m>1 ? a_->gpu.tokens : nullptr,
+                         nullptr,a_->hidden,use_anchor ? slot_->Anchor() : nullptr};
+    return DecodeDraft(src,m,pos,nullptr);
+  }
+  Embed(a_->temp,tokens,1);
+  if (!override_rows_.empty())
+    gpu::ScatterEmbedOverrides(a_->temp, vision_ws_, override_rows_, override_embeds_, 1, use_anchor ? 0 : 1, m);
+  Norm(a_->temp,a_->temp,plan_.embed_norm,m);
+  if (!use_anchor) {
+    Buffer::Copy(a_->x,a_->hidden,m*kWidth*sizeof(float));
+  } else {
+    Buffer::Copy(a_->x,slot_->Anchor(),kWidth*sizeof(float));
+    if (m>1) Buffer::Copy(a_->x+kWidth,a_->hidden,(m-1)*kWidth*sizeof(float));
+  }
+  Norm(a_->x,a_->x,plan_.hidden_norm,m);
+  gpu::Concat<<<dim3(kWidth/256,m),256>>>(a_->concat,a_->temp,a_->x);
+  Mx(a_->residual,Prepare(a_->concat,m*2*kWidth),plan_.input,m);
+  Norm(a_->x,a_->residual,plan_.attention_norm,m);
+  Keys(plan_.draft_attention,Prepare(a_->x,m*kWidth),m);
+  slot_->kv[kDsa].StoreDraft(a_->k,a_->v,a_->ik,pos,m);
 }
 }  // namespace crucible::nemochonk

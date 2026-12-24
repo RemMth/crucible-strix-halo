@@ -197,6 +197,19 @@ void TestPackedWoAK6(hipStream_t stream) {
       const bool same = SameBits(expected, actual, static_cast<size_t>(rows) * groups * rank, stream);
       if (!same) std::fprintf(stderr, "  packed wo_a K=%d rows=%d differs\n", k, rows);
       CHECK(same);
+
+      // Compare the grouped projection to the original per-row, per-group GEMV.
+      for (int r = 0; r < rows; ++r) {
+        for (int group = 0; group < groups; ++group) {
+          const size_t index = static_cast<size_t>(r) * groups + group;
+          gpu_detail::RunDeviceLinear(host_groups[group], src_ref + index * grp_in, 1, true, true, xh, part,
+                                      expected + index * rank, stream, part_cap);
+        }
+      }
+      HIP_OK(hipMemsetAsync(actual, 0xff, static_cast<size_t>(rows) * groups * rank * sizeof(float), stream));
+      gpu_detail::RunWoAGroupsGpu(host_groups, d_groups, k, g, rows, true, src_ref, q_alias, part, part_cap, actual,
+                                  stream, /*quantize=*/false);
+      CHECK(SameBits(expected, actual, static_cast<size_t>(rows) * groups * rank, stream));
     }
   }
 }
@@ -664,6 +677,7 @@ void TestIndexerIu4(hipStream_t stream) {
 }  // namespace
 
 int main() {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const bool exact_mode = crucible::NumericsExact();
   std::printf("test_deepseekv41_prefill_v0452_gpu: starting (exact_mode=%d)\n", exact_mode ? 1 : 0);
   hipStream_t stream = nullptr;

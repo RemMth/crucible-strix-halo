@@ -1,7 +1,7 @@
 //! Unit tests of the batch worker on a scripted engine (the object.__new__(BatchedEngineBackend) tests of
 //! server/tests/test_batch_backend.py, test_batch_scheduler.py, test_sched_l2.py, test_spec_span_server.py and
 //! test_ready_model.py). Each test names the Python test that it mirrors.
-use super::backend::{batch_submit_for_test, build_job, EngineConfig, Shared, SubmitOptions};
+use super::backend::{batch_submit_for_test, build_job, EngineConfig, Shared, SubmitOptions, MAX_KV_POOL_RELEASES};
 use super::batch::{Batch, LiveRequest, StageReply, SPEC_SPAN_MAX, STAGE_MIN_TOKENS};
 use super::batch_backend::{plan, BatchOptions, ReadyCheck};
 use super::error::SchedError;
@@ -13,6 +13,8 @@ use super::testkit::*;
 use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
 use std::sync::{Arc, Mutex};
+
+mod state_order_tests;
 
 fn err_is_runtime<T>(r: Result<T, SchedError>) -> bool {
     matches!(r, Err(e) if e.is_runtime_error())
@@ -350,7 +352,11 @@ fn nano_branch_waits_for_the_exact_system_cut_not_a_whole_pass() {
     let mut s = scripted();
     s.batch.shared.config_mut().model.arch = "nemochonk".into();
     s.batch.prefix_grid = Some(1);
-    let options = SubmitOptions { cache_prefix_tokens: Some(Value::Int(513)), ..SubmitOptions::new() };
+    let options = SubmitOptions {
+        cache_prefix_tokens: Some(Value::Int(514)),
+        shared_prefix_tokens: Some(Value::Int(513)),
+        ..SubmitOptions::new()
+    };
     let job = |token| {
         let mut ids = vec![7; 513];
         ids.push(token);
@@ -366,6 +372,47 @@ fn nano_branch_waits_for_the_exact_system_cut_not_a_whole_pass() {
     assert!(s.batch.wait_for_prefix(&consumer));
     s.batch.active.get_mut(&1).unwrap().prefilled = 513;
     assert!(!s.batch.wait_for_prefix(&consumer));
+}
+
+#[test]
+fn nemochonk_prefix_admission_uses_shared_prefix_and_respects_min_cut() {
+    use super::backend::build_job;
+    let mut s = scripted();
+    s.batch.shared.config_mut().model.arch = "nemochonk".into();
+    s.batch.prefix_grid = Some(1);
+    s.batch.prefix_min_cut = 300;
+    let ids = vec![7; 400];
+    // cache_prefix_tokens alone must not create a cut on NemoChonk.
+    let cache_only = build_job(
+        &s.batch.shared,
+        &ids,
+        &request(1),
+        &SubmitOptions { cache_prefix_tokens: Some(Value::Int(350)), ..SubmitOptions::new() },
+    )
+    .unwrap();
+    assert_eq!(s.batch.plan_prefix(&cache_only), (0, None));
+    // shared_prefix_tokens below prefix_min_cut is skipped.
+    let too_short = build_job(
+        &s.batch.shared,
+        &ids,
+        &request(1),
+        &SubmitOptions { shared_prefix_tokens: Some(Value::Int(299)), ..SubmitOptions::new() },
+    )
+    .unwrap();
+    assert_eq!(s.batch.plan_prefix(&too_short), (0, None));
+    // shared_prefix_tokens >= max(256, prefix_min_cut) is used.
+    let ok = build_job(
+        &s.batch.shared,
+        &ids,
+        &request(1),
+        &SubmitOptions {
+            cache_prefix_tokens: Some(Value::Int(400)),
+            shared_prefix_tokens: Some(Value::Int(320)),
+            ..SubmitOptions::new()
+        },
+    )
+    .unwrap();
+    assert_eq!(s.batch.plan_prefix(&ok), (320, None));
 }
 
 #[test]
@@ -2577,6 +2624,104 @@ fn test_decode_kv_pool_busy_ends_only_overflowing_request_without_protocol_error
     }
 }
 
+/// A pool preemption of a held slot: the request still waits for its answer phase and decodes no token past its cap.
+#[test]
+fn a_preempted_hold_waits_for_its_answer() {
+    for outcome in ["timeout", "closed", "answered"] {
+        let mut s = scripted();
+        s.clock.set(1.0);
+        s.batch.free_contexts = vec![];
+        let peer = job(r#"{"ids": [1, 2, 3], "max_tokens": 3}"#);
+        let capped = job(r#"{"ids": [10, 11, 12], "max_tokens": 6, "pause_at": 2}"#);
+        capped.set_think_cap(Some(2));
+        for (id, j) in [(1, &peer), (2, &capped)] {
+            let mut entry = live(j.clone());
+            entry.generation = id;
+            entry.slot_context = 128;
+            entry.ready = true;
+            entry.pause_at = int_of(j.payload.fields.get("pause_at"));
+            s.batch.active.insert(id, entry);
+        }
+        let step = |ids: &[i64]| {
+            crate::dict! {"op" => "step", "request_ids" => Value::List(ids.iter().map(|id| Value::Int(*id)).collect())}
+        };
+        s.link.respond(|_| vec![token(1, 1, 50), token(2, 2, 60), batch_end("step")]);
+        s.batch.command(step(&[1, 2]), None).expect("step");
+        s.link.respond(|_| {
+            vec![
+                token(1, 1, 51),
+                token(2, 2, 61),
+                v(r#"{"event":"held","request_id":2,"slot_generation":2}"#),
+                batch_end("step"),
+            ]
+        });
+        s.batch.command(step(&[1, 2]), None).expect("hold");
+        assert!(capped.is_held());
+        s.link.respond(|_| {
+            vec![
+                token(1, 1, 52),
+                v(r#"{"event":"paused","request_id":2,"slot_generation":2,"reason":"kv_pool_lifo"}"#),
+                v(r#"{"event":"done","request_id":1,"slot_generation":1,"finish_reason":"length","prompt_tokens":3,"completion_tokens":3}"#),
+                batch_end("step"),
+            ]
+        });
+        s.batch.command(step(&[1]), None).expect("preemption");
+        assert!(!capped.is_held(), "the slot is gone, so the answer needs a reservation");
+        assert_eq!(s.batch.paused[0].generated_tokens, vec![60, 61]);
+
+        // The peer has ended, but the capped request does not decode on.
+        let opened = Arc::new(Mutex::new(vec![]));
+        let seen = opened.clone();
+        s.link.respond(move |cmd| {
+            seen.lock().unwrap().push(cmd.clone());
+            let id = int_of(cmd.get("request_id")).unwrap();
+            vec![
+                v(&format!(r#"{{"event":"opened","request_id":{id},"slot_generation":{},"slot_context":128,"cached_tokens":0}}"#, id + 2)),
+                batch_end("open"),
+            ]
+        });
+        assert!(!s.batch.admit().expect("wait"));
+        assert_eq!((s.batch.paused.len(), opened.lock().unwrap().len()), (1, 0));
+        // It holds no slot, so it does not stop a new request.
+        let fresh = job(r#"{"ids": [7, 8], "max_tokens": 2}"#);
+        s.batch.waiting.push_back(fresh.clone());
+        s.batch.shared.add_pending(2);
+        assert!(s.batch.admit().expect("a new request"));
+        assert_eq!((s.batch.active.len(), s.batch.paused.len()), (1, 1));
+        let id = *s.batch.active.keys().next().unwrap();
+        s.batch.release(id).expect("the new request ends");
+
+        match outcome {
+            "timeout" => s.clock.advance(s.batch.output_timeout),
+            "closed" => capped.set_think_cap(None),
+            _ => {
+                capped.cancel_job();
+                assert!(s.batch.admit().expect("answered"));
+                assert!(s.batch.paused.is_empty());
+                assert_eq!(opened.lock().unwrap().len(), 1);
+                continue;
+            }
+        }
+        // No answer comes: the request goes on as it does after the hold of a slot.
+        assert!(s.batch.admit().expect("resume"));
+        let commands = opened.lock().unwrap();
+        let request = commands.last().unwrap().get("request").expect("request");
+        assert_eq!(int_of(request.get("max_tokens")), Some(4), "{outcome}");
+        assert!(request.get("pause_at").is_none());
+    }
+}
+
+/// The end of a lease ends its hold.
+#[test]
+fn a_released_job_is_not_held() {
+    let mut s = scripted();
+    let j = job(r#"{"ids": [1, 2, 3], "max_tokens": 6, "pause_at": 2}"#);
+    j.set_held(true);
+    s.batch.active.insert(1, live(j.clone()));
+    s.batch.release(1).expect("release");
+    assert!(!j.is_held());
+}
+
 #[test]
 fn test_lifo_pause_resume_zero_lost_or_duplicated_tokens_and_cancel_while_paused() {
     let mut s = scripted();
@@ -2764,6 +2909,173 @@ fn test_single_session_pool_limit_and_kv_pool_status_refresh() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].get("state").and_then(Value::as_str), Some("paused"));
     assert_eq!(int_of(items[0].get("generated_tokens")), Some(1));
+}
+
+#[test]
+fn test_kv_pool_release_runs_at_the_next_boundary_and_answers_the_waiter() {
+    let mut s = scripted();
+    s.batch.kv_pool_release_op = true;
+    let first = s.batch.shared.request_kv_pool_release(2).expect("queued");
+    let second = s.batch.shared.request_kv_pool_release(0).expect("queued");
+    s.link.respond(|command| {
+        assert_eq!(command.get("op").and_then(Value::as_str), Some("kv_pool_release"));
+        let target = int_of(command.get("target_segments")).expect("target");
+        vec![
+            v(&format!(r#"{{"event":"kv_pool_release","data":{{"supported":true,"target_segments":{target}}}}}"#)),
+            batch_end("kv_pool_release"),
+        ]
+    });
+    s.batch.work_once().expect("release");
+    assert_eq!(s.link.ops(), vec!["kv_pool_release", "kv_pool_release"]);
+    assert_eq!(int_of(first.reply.try_recv().expect("first reply").get("target_segments")), Some(2));
+    assert_eq!(int_of(second.reply.try_recv().expect("second reply").get("target_segments")), Some(0));
+    // The queue is empty: another pass sends no command.
+    s.batch.work_once().expect("idle");
+    assert_eq!(s.link.ops().len(), 2);
+
+    // A stopped worker disconnects the waiters.
+    let late = s.batch.shared.request_kv_pool_release(2).expect("queued");
+    s.batch.finish();
+    assert_eq!(late.reply.try_recv().unwrap_err(), std::sync::mpsc::TryRecvError::Disconnected);
+}
+
+fn answer_kv_pool(s: &Scripted) {
+    s.link.respond(|command| {
+        let op = command.get("op").and_then(Value::as_str).expect("op").to_string();
+        let mut reply = match op.as_str() {
+            "kv_pool_release" => {
+                let target = int_of(command.get("target_segments")).expect("target");
+                vec![v(&format!(
+                    r#"{{"event":"kv_pool_release","data":{{"supported":true,"target_segments":{target}}}}}"#
+                ))]
+            }
+            "kv_pool_status" => vec![v(r#"{"event":"kv_pool","data":{"supported":true}}"#)],
+            _ => vec![],
+        };
+        reply.push(batch_end(&op));
+        reply
+    });
+}
+
+#[test]
+fn test_kv_pool_release_skips_a_caller_that_gave_up() {
+    let mut s = scripted();
+    s.batch.kv_pool_release_op = true;
+    let shared = s.batch.shared.clone();
+    let err = shared.release_kv_pool(0, std::time::Duration::ZERO).unwrap_err();
+    assert_eq!((err.status, err.to_string().contains("in time")), (503, true));
+    let live = shared.request_kv_pool_release(8).expect("queued");
+    answer_kv_pool(&s);
+    s.batch.work_once().expect("release");
+    assert_eq!(s.link.ops(), ["kv_pool_release"]);
+    assert_eq!(int_of(live.reply.try_recv().expect("reply").get("target_segments")), Some(8));
+}
+
+#[test]
+fn test_kv_pool_release_bounds_the_waiting_calls() {
+    let s = scripted();
+    let shared = s.batch.shared.clone();
+    // Calls that gave up do not use the limit.
+    for _ in 0..100 {
+        shared.release_kv_pool(0, std::time::Duration::ZERO).unwrap_err();
+    }
+    let live: Vec<_> = (0..MAX_KV_POOL_RELEASES).map(|_| shared.request_kv_pool_release(1).expect("queued")).collect();
+    assert_eq!(lock(&shared.kv_pool_releases).len(), live.len());
+    assert_eq!(shared.request_kv_pool_release(1).err().expect("full").status, 503);
+}
+
+#[test]
+fn test_kv_pool_release_counts_the_waiting_calls_while_the_worker_runs() {
+    let mut s = scripted();
+    s.batch.kv_pool_release_op = true;
+    let shared = s.batch.shared.clone();
+    let _live: Vec<_> = (0..MAX_KV_POOL_RELEASES).map(|_| shared.request_kv_pool_release(1).expect("queued")).collect();
+    let late = Arc::new(Mutex::new(vec![]));
+    let (calls, queue) = (late.clone(), shared.clone());
+    s.link.respond(move |_| {
+        let mut calls = lock(&calls);
+        if calls.is_empty() {
+            // The first release runs, so one place is free.
+            calls.extend((0..MAX_KV_POOL_RELEASES).map(|_| queue.request_kv_pool_release(1)));
+        }
+        vec![v(r#"{"event":"kv_pool_release","data":{"supported":true}}"#), batch_end("kv_pool_release")]
+    });
+    s.batch.work_once().expect("release");
+    assert_eq!(lock(&late).iter().filter(|call| call.is_ok()).count(), 1);
+    // A pass runs only the calls that waited at its start.
+    assert_eq!(s.link.ops().len(), MAX_KV_POOL_RELEASES);
+    assert_eq!(lock(&shared.kv_pool_releases).len(), 1);
+}
+
+#[test]
+fn test_kv_pool_release_ends_at_once_when_the_engine_stops() {
+    let s = scripted();
+    let shared = s.batch.shared.clone();
+    let waiting = shared.request_kv_pool_release(2).expect("queued");
+    shared.close_jobs();
+    assert_eq!(waiting.reply.try_recv().unwrap_err(), std::sync::mpsc::TryRecvError::Disconnected);
+    // A call that passed the handler's check before the close.
+    let err = shared.release_kv_pool(2, std::time::Duration::from_secs(1)).unwrap_err();
+    assert_eq!((err.status, err.to_string().as_str()), (503, "The engine stopped."));
+    assert!(lock(&shared.kv_pool_releases).is_empty());
+
+    // The engine stops while the call waits.
+    let s = scripted();
+    let shared = s.batch.shared.clone();
+    let caller = {
+        let shared = shared.clone();
+        std::thread::spawn(move || shared.release_kv_pool(2, std::time::Duration::from_secs(20)))
+    };
+    while lock(&shared.kv_pool_releases).is_empty() {
+        std::thread::yield_now();
+    }
+    shared.close_jobs();
+    assert_eq!(caller.join().expect("caller").unwrap_err().to_string(), "The engine stopped.");
+}
+
+#[test]
+fn test_kv_pool_release_runs_after_the_cancellations_and_refreshes_once() {
+    let mut s = scripted();
+    s.batch.kv_pool_op = true;
+    s.batch.kv_pool_release_op = true;
+    let gone = job(r#"{"ids": [1, 2, 3], "max_tokens": 4}"#);
+    let mut entry = live(gone.clone());
+    entry.generation = 1;
+    s.batch.active.insert(1, entry);
+    gone.cancel_job();
+    s.batch.shared.kv_pool_requested.store(true, std::sync::atomic::Ordering::Release);
+    let _waiter = s.batch.shared.request_kv_pool_release(2).expect("queued");
+    answer_kv_pool(&s);
+    s.batch.work_once().expect("tick");
+    assert_eq!(s.link.ops(), ["close", "kv_pool_release", "kv_pool_status"]);
+}
+
+#[test]
+fn test_kv_pool_release_shows_in_the_silence_detail() {
+    let mut s = scripted();
+    s.batch.kv_pool_release_op = true;
+    let _waiter = s.batch.shared.request_kv_pool_release(2).expect("queued");
+    let shared = s.batch.shared.clone();
+    let seen = Arc::new(Mutex::new(None));
+    let seen_c = seen.clone();
+    s.link.respond(move |_| {
+        *seen_c.lock().unwrap() = shared.silence_detail(0.0);
+        vec![v(r#"{"event":"kv_pool_release","data":{"supported":true}}"#), batch_end("kv_pool_release")]
+    });
+    s.batch.work_once().expect("release");
+    let detail = seen.lock().unwrap().clone().expect("in flight");
+    assert!(detail.starts_with("op=kv_pool_release "), "{detail}");
+    assert!(s.batch.shared.silence_detail(0.0).is_none());
+}
+
+#[test]
+fn test_kv_pool_release_rejects_a_wrong_engine_reply() {
+    let mut s = scripted();
+    s.batch.kv_pool_release_op = true;
+    let waiter = s.batch.shared.request_kv_pool_release(2).expect("queued");
+    s.link.respond(|_| vec![batch_end("ping")]);
+    assert!(err_is_runtime(s.batch.work_once()));
+    assert!(waiter.reply.try_recv().is_err());
 }
 
 #[test]
@@ -3554,4 +3866,374 @@ fn routed_resume_names_its_pause() {
         let open = seen.lock().unwrap().clone().expect("open sent");
         assert_eq!(int_of(open.get("request").and_then(|r| r.get("pause_id"))), expected);
     }
+}
+
+#[test]
+fn kept_slot_return_unblocks_kv_pool_and_bumps_completion_epoch() {
+    // Expired or gone kept slot return to free_contexts must unblock kv_pool_blocked and advance completion_epoch.
+    let mut s = scripted();
+    s.clock.set(100.0);
+    s.batch.kv_pool_blocked = true;
+    s.batch.completion_epoch = 3;
+    let first = job(r#"{"ids":[1,2],"max_tokens":4}"#);
+    s.batch.kept.insert(first.key(), (first.clone(), 2048, 0.0));
+    assert!(s.batch.admit().unwrap());
+    assert!(s.batch.kept.is_empty());
+    assert_eq!(s.batch.free_contexts, vec![2048]);
+    assert!(!s.batch.kv_pool_blocked);
+    assert_eq!(s.batch.completion_epoch, 4);
+
+    // Kept successor whose need exceeds all free+kept slots also returns slot_context cleanly.
+    let mut s2 = scripted();
+    s2.clock.set(1.0);
+    s2.batch.kv_pool_blocked = true;
+    s2.batch.completion_epoch = 7;
+    let first2 = job(r#"{"ids":[1,2],"max_tokens":4}"#);
+    let follow2 = SchedJob::from_parts(crate::sched::job::JobParts {
+        after: Some(first2.clone()),
+        ..crate::sched::job::JobParts::new(
+            crate::dict! {"ids" => crate::pyval::ints(&[1; 100]), "max_tokens" => 4000_i64},
+            0.0,
+        )
+    });
+    s2.batch.kept.insert(first2.key(), (first2.clone(), 2048, 0.0));
+    s2.batch.waiting.push_back(follow2.clone());
+    assert!(s2.batch.admit().unwrap());
+    assert!(s2.batch.kept.is_empty());
+    assert_eq!(s2.batch.free_contexts, vec![2048]);
+    assert!(!s2.batch.kv_pool_blocked);
+    assert_eq!(s2.batch.completion_epoch, 8);
+}
+
+#[test]
+fn paused_job_blocks_only_fitting_ready_slots() {
+    use crate::sched::batch::PausedJob;
+
+    // 1. A paused job requiring a larger slot (8192) must not block a short waiting job from taking a 2048 slot.
+    let mut s = scripted();
+    s.batch.free_contexts = vec![2048];
+    s.batch.completion_epoch = 1;
+    let big_paused = job(r#"{"ids":[1,2,3],"max_tokens":8190}"#);
+    s.batch.paused.push_back(PausedJob {
+        job: big_paused,
+        original_prompt_len: 3,
+        original_max_tokens: 8190,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 1,
+        paused_generation: 1,
+    });
+    let short_wait = job(r#"{"ids":[4,5],"max_tokens":16}"#);
+    s.batch.shared.add_pending(short_wait.ids_len());
+    s.batch.waiting.push_back(short_wait.clone());
+    s.batch.open_stub = Some(Box::new(|_, slot| {
+        assert_eq!(slot, 2048);
+        true
+    }));
+    assert!(s.batch.admit().unwrap(), "short job should use 2048 slot while paused job needs 8192");
+    assert!(s.batch.waiting.is_empty());
+
+    // 2. A paused job waiting in compile_waits must not block a waiting job from taking a free 2048 slot.
+    let mut s2 = scripted();
+    s2.clock.set(1.0);
+    s2.batch.free_contexts = vec![2048];
+    s2.batch.completion_epoch = 2;
+    let compiling = job(r#"{"ids":[1,2],"max_tokens":16}"#);
+    s2.batch.compile_waits.insert(compiling.key(), (0.5, 5.0));
+    s2.batch.paused.push_back(PausedJob {
+        job: compiling,
+        original_prompt_len: 2,
+        original_max_tokens: 16,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 1,
+        paused_generation: 1,
+    });
+    let wait2 = job(r#"{"ids":[4,5],"max_tokens":16}"#);
+    s2.batch.shared.add_pending(wait2.ids_len());
+    s2.batch.waiting.push_back(wait2);
+    s2.batch.open_stub = Some(Box::new(|_, slot| {
+        assert_eq!(slot, 2048);
+        true
+    }));
+    assert!(s2.batch.admit().unwrap(), "waiting job should proceed while paused job is in compile_waits");
+
+    // 3. A resumable paused job that fits 2048 (waiting on completion_epoch while active is busy) still blocks 2048.
+    let mut s3 = scripted();
+    s3.batch.free_contexts = vec![2048];
+    s3.batch.completion_epoch = 1;
+    let active_job = job(r#"{"ids":[9],"max_tokens":8}"#);
+    s3.batch.active.insert(1, LiveRequest::new(active_job));
+    let ready_paused = job(r#"{"ids":[1,2],"max_tokens":16}"#);
+    s3.batch.paused.push_back(PausedJob {
+        job: ready_paused,
+        original_prompt_len: 2,
+        original_max_tokens: 16,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 2,
+        paused_generation: 1,
+    });
+    let wait3 = job(r#"{"ids":[4,5],"max_tokens":16}"#);
+    s3.batch.shared.add_pending(wait3.ids_len());
+    s3.batch.waiting.push_back(wait3);
+    s3.batch.open_stub = Some(Box::new(|_, _| panic!("must not steal slot from resumable paused job")));
+    assert!(!s3.batch.admit().unwrap(), "resumable paused job fitting 2048 must still block waiting job");
+}
+
+#[test]
+fn admit_paused_scans_past_oversized_and_compiling_paused_heads() {
+    use crate::sched::batch::PausedJob;
+
+    // Scenario 1 (H1): mixed slot classes — paused[0] needs 8192, paused[1] needs 512, waiting[0] needs 16,
+    // free_contexts = [2048]. admit() must resume paused[1] on 2048 instead of deadlocking the free slot.
+    let mut s = scripted();
+    s.batch.free_contexts = vec![2048];
+    s.batch.completion_epoch = 2;
+    let p_big = job(r#"{"ids":[1,2,3],"max_tokens":8190}"#);
+    let p_small = job(r#"{"ids":[4,5],"max_tokens":510}"#);
+    s.batch.paused.push_back(PausedJob {
+        job: p_big,
+        original_prompt_len: 3,
+        original_max_tokens: 8190,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 1,
+        paused_generation: 1,
+    });
+    s.batch.paused.push_back(PausedJob {
+        job: p_small.clone(),
+        original_prompt_len: 2,
+        original_max_tokens: 510,
+        generated_tokens: vec![11],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 2,
+        paused_generation: 2,
+    });
+    let w = job(r#"{"ids":[6,7],"max_tokens":16}"#);
+    s.batch.shared.add_pending(w.ids_len());
+    s.batch.waiting.push_back(w);
+    s.link.respond(|cmd| {
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        vec![
+            v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":10,"slot_context":2048,"cached_tokens":2}}"#)),
+            batch_end("open"),
+        ]
+    });
+    assert!(s.batch.admit().unwrap(), "paused[1] must resume on free 2048 slot when paused[0] needs 8192");
+    assert!(s.batch.running(&p_small));
+    assert_eq!(s.batch.paused.len(), 1);
+
+    // Scenario 2 (H1): paused[0] is in active compile_waits, paused[1] is ready for 2048.
+    let mut s2 = scripted();
+    s2.clock.set(1.0);
+    s2.batch.free_contexts = vec![2048];
+    s2.batch.completion_epoch = 2;
+    let p_comp = job(r#"{"ids":[1,2],"max_tokens":64}"#);
+    let p_ready = job(r#"{"ids":[4,5],"max_tokens":64}"#);
+    s2.batch.compile_waits.insert(p_comp.key(), (0.5, 5.0));
+    s2.batch.paused.push_back(PausedJob {
+        job: p_comp,
+        original_prompt_len: 2,
+        original_max_tokens: 64,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 1,
+        paused_generation: 1,
+    });
+    s2.batch.paused.push_back(PausedJob {
+        job: p_ready.clone(),
+        original_prompt_len: 2,
+        original_max_tokens: 64,
+        generated_tokens: vec![11],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 2,
+        paused_generation: 2,
+    });
+    let w2 = job(r#"{"ids":[6,7],"max_tokens":16}"#);
+    s2.batch.shared.add_pending(w2.ids_len());
+    s2.batch.waiting.push_back(w2);
+    s2.link.respond(|cmd| {
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        vec![
+            v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":11,"slot_context":2048,"cached_tokens":2}}"#)),
+            batch_end("open"),
+        ]
+    });
+    assert!(s2.batch.admit().unwrap(), "paused[1] must resume on 2048 when paused[0] is in compile_waits");
+    assert!(s2.batch.running(&p_ready));
+    assert_eq!(s2.batch.paused.len(), 1);
+
+    // Scenario 3 (H1 FIFO preservation): active non-empty, paused[0] (need=1000) blocked on completion_epoch,
+    // paused[1] (need=1000) has older paused_epoch -> must NOT jump ahead of paused[0] onto competing 2048 slot.
+    // Meanwhile paused[2] (need=200) CAN resume onto a smaller non-competing 512 slot (< 1000).
+    let mut s3 = scripted();
+    s3.batch.free_contexts = vec![2048];
+    s3.batch.completion_epoch = 2;
+    s3.batch.active.insert(1, LiveRequest::new(job(r#"{"ids":[9],"max_tokens":8}"#)));
+    let p_blocked = job(r#"{"ids":[1,2],"max_tokens":999}"#);
+    let p_later = job(r#"{"ids":[3,4],"max_tokens":999}"#);
+    s3.batch.paused.push_back(PausedJob {
+        job: p_blocked,
+        original_prompt_len: 2,
+        original_max_tokens: 999,
+        generated_tokens: vec![10],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 2, // == completion_epoch -> blocked
+        original_request_id: 2,
+        paused_generation: 1,
+    });
+    s3.batch.paused.push_back(PausedJob {
+        job: p_later.clone(),
+        original_prompt_len: 2,
+        original_max_tokens: 999,
+        generated_tokens: vec![11],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1, // < completion_epoch, but competes for 2048 (>= 1000)
+        original_request_id: 3,
+        paused_generation: 2,
+    });
+    assert!(!s3.batch.admit().unwrap(), "paused[1] must not jump ahead of competing epoch-blocked paused[0]");
+    assert!(!s3.batch.running(&p_later));
+
+    let p_tiny = job(r#"{"ids":[5,6],"max_tokens":199}"#);
+    s3.batch.paused.push_back(PausedJob {
+        job: p_tiny.clone(),
+        original_prompt_len: 2,
+        original_max_tokens: 199,
+        generated_tokens: vec![12],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 4,
+        paused_generation: 3,
+    });
+    s3.batch.free_contexts.push(512);
+    s3.link.respond(|cmd| {
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        vec![
+            v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":12,"slot_context":512,"cached_tokens":2}}"#)),
+            batch_end("open"),
+        ]
+    });
+    assert!(s3.batch.admit().unwrap(), "non-competing paused[2] (need 200) must resume on 512 slot (< 1000)");
+    assert!(s3.batch.running(&p_tiny));
+}
+
+#[test]
+fn fork_slot_allows_sibling_when_paused_job_cannot_use_slot() {
+    use crate::sched::batch::PausedJob;
+    use crate::sched::job::JobParts;
+
+    let mut s = scripted();
+    s.batch.shared.config_mut().fork_op = true;
+    s.batch.free_contexts = vec![2048];
+    s.batch.completion_epoch = 1;
+
+    let leader = job(r#"{"ids":[1,2,3],"max_tokens":16,"cache_control":"auto"}"#);
+    s.batch.stamp(&leader);
+    let mut entry = LiveRequest::new(leader.clone());
+    entry.ready = true;
+    entry.count = 1;
+    entry.slot_context = 2048;
+    s.batch.active.insert(1, entry);
+
+    let sibling = SchedJob::from_parts(JobParts {
+        fork_of: Some(Arc::downgrade(&leader)),
+        ..JobParts::new(crate::dict! {"ids" => crate::pyval::ints(&[1, 2, 3]), "max_tokens" => 16_i64, "cache_control" => "auto"}, 0.0)
+    });
+    s.batch.stamp(&sibling);
+    s.batch.siblings.push_back(sibling.clone());
+
+    // Paused job needs 8192 (> 2048): must NOT block sibling from forking into 2048!
+    let big_paused = job(r#"{"ids":[9,9],"max_tokens":8191}"#);
+    s.batch.paused.push_back(PausedJob {
+        job: big_paused,
+        original_prompt_len: 2,
+        original_max_tokens: 8191,
+        generated_tokens: vec![50],
+        paused_at: 0.0,
+        paused_count: 1,
+        paused_epoch: 1,
+        original_request_id: 9,
+        paused_generation: 1,
+    });
+
+    let seen_fork = std::sync::Arc::new(std::sync::Mutex::new(None::<i64>));
+    let seen_fork_cb = seen_fork.clone();
+    s.link.respond(move |cmd| {
+        *seen_fork_cb.lock().unwrap() = int_of(cmd.get("fork_from"));
+        let rid = int_of(cmd.get("request_id")).unwrap();
+        vec![
+            v(&format!(r#"{{"event":"opened","request_id":{rid},"slot_generation":5,"slot_context":2048,"cached_tokens":3}}"#)),
+            batch_end("open"),
+        ]
+    });
+    assert!(s.batch.fork_siblings().unwrap());
+    assert_eq!(*seen_fork.lock().unwrap(), Some(1), "sibling must fork leader into 2048 slot when paused job needs 8192");
+    assert!(s.batch.running(&sibling));
+}
+
+#[test]
+fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
+    let mut s = scripted();
+    {
+        let mut cfg = s.batch.shared.config_mut();
+        cfg.model.arch = "nemochonk".into();
+        cfg.model_reported = true;
+    }
+    let ready = v(
+        r#"{"event":"ready","protocol":"batch-v1","context":128,"streams":4,"slot_contexts":[128,128,128,128],"prefill_rows":16,"has_dflash":true,"max_spec":15,"model":{"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072}}"#,
+    );
+    let mut check = ReadyCheck {
+        streams: 4,
+        expected_contexts: vec![128; 4],
+        requested_layout: (4, 128, 0),
+        ..Default::default()
+    };
+    let mut cfg_check = EngineConfig { context: 128, stop_ids: vec![2], ..Default::default() };
+    check.validate(&mut cfg_check, &ready).unwrap();
+    *s.batch.shared.config_mut() = cfg_check;
+
+    // C=1 with spec=15: accepts pass_rows=16 and adaptive pass_rows=4, rejects 17.
+    let j1 = job(r#"{"ids":[1,2],"max_tokens":32,"spec":15}"#);
+    s.batch.stamp(&j1);
+    let mut l1 = LiveRequest::new(j1.clone());
+    l1.ready = true;
+    s.batch.active.insert(1, l1);
+    let mut toks1 = IndexMap::new();
+    toks1.insert(1, vec![10, 11, 12]);
+    assert!(s.batch.count_rounds(&toks1, "verify_step", Some(&Value::Int(16))).is_ok());
+    assert!(s.batch.count_rounds(&toks1, "verify_step", Some(&Value::Int(4))).is_ok());
+    assert!(s.batch.count_rounds(&toks1, "verify_step", Some(&Value::Int(17))).is_err());
+
+    // C=4 with spec=15 (capped to 7 proposals/slot = 8 rows/slot -> 32 total): accepts 32, rejects 33.
+    let mut toks4 = IndexMap::new();
+    toks4.insert(1, vec![10]);
+    for id in 2..=4u64 {
+        let j = job(r#"{"ids":[1,2],"max_tokens":32,"spec":15}"#);
+        s.batch.stamp(&j);
+        let mut l = LiveRequest::new(j);
+        l.ready = true;
+        s.batch.active.insert(id, l);
+        toks4.insert(id, vec![10]);
+    }
+    assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(32))).is_ok());
+    assert!(s.batch.count_rounds(&toks4, "verify_step", Some(&Value::Int(33))).is_err());
 }

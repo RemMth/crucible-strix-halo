@@ -5,9 +5,9 @@ The host and HIP builds use the same forward schedule. The FFI layer manages req
 
 The default GPU path packs the GDP inputs as Q4 and the GDP outputs as Q6.
 The DSA query, key, value and output projections use Q6.
-The dense and shared FFNs and routed down projections use Q5.
+The dense and shared FFNs use Q5.
 These projections use one fitted BF16 scale per 32 weights.
-The target uses Q8 for the router, index projections and first 65,536 vocabulary rows. The remaining rows use Q6.
+The target uses Q8 for the router, routed down and up projections, index projections and first 65,536 vocabulary rows. The remaining rows use Q6.
 The draft uses Q4 for large projections and the first 16,384 vocabulary rows.
 For each remaining band of 32 IDs, the draft scores one candidate with the target weights.
 The previous committed row ranks these candidates. It uses coarse scores when the target screens that row.
@@ -76,7 +76,8 @@ An open reasoning interval extends to the end of the supplied IDs. Equal boundar
 A legacy request with only a positive `think_moe_end` replays from position zero.
 
 Use `--lookup 7` for exact suffix proposals on copy and edit requests.
-At six or more active requests, default mode skips MTP and keeps the draft cache current.
+Default mode uses MTP-3 through five active requests, MTP-2 at six or seven, and MTP-1 at eight.
+Exact mode keeps MTP-3 through eight active requests.
 A session can use one to eight slots. Each slot owns its KV and GDP state.
 The target packs up to 32 rows. The GPU groups expert routes across slots without a host synchronization.
 Use `nemochonk_rollback_gpu CHECKPOINT --batch` to check token and logit parity across layouts.

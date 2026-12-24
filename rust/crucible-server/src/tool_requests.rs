@@ -57,16 +57,18 @@ fn history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
 
 fn checked_history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
     let Value::List(calls) = value else {
-        return Err(ApiError::param("Assistant tool_calls must be a nonempty list of at most 128 calls.", "messages"));
+        return Err(ApiError::param("Assistant tool_calls must be a list of at most 128 calls.", "messages"));
     };
-    if calls.is_empty() || calls.len() > 128 {
-        return Err(ApiError::param("Assistant tool_calls must be a nonempty list of at most 128 calls.", "messages"));
+    if calls.len() > 128 {
+        return Err(ApiError::param("Assistant tool_calls must be a list of at most 128 calls.", "messages"));
     }
     let mut result = vec![];
     for call in calls {
         let ok = match call {
             Value::Dict(d) => {
-                d.len() == 3
+                // Open WebUI keeps the index of the stream delta in its history.
+                let index = usize::from(matches!(d.get("index"), Some(Value::Int(_) | Value::Null)));
+                d.len() == 3 + index
                     && d.contains_key("id")
                     && d.contains_key("type")
                     && d.contains_key("function")
@@ -82,8 +84,8 @@ fn checked_history_calls(value: &Value) -> Result<Vec<Value>, ApiError> {
             ));
         }
         let function = call.get("function").unwrap();
-        let fok =
-            matches!(function, Value::Dict(f) if f.len() == 2 && f.contains_key("name") && f.contains_key("arguments"));
+        let fok = matches!(function, Value::Dict(f) if f.contains_key("name") && f.contains_key("arguments")
+            && f.iter().all(|(key, value)| matches!(key.as_str(), "name" | "arguments") || value.is_null()));
         if !fok {
             return Err(ApiError::param("Each tool call function needs name and arguments.", "messages"));
         }
@@ -135,6 +137,24 @@ fn message_content(
     Ok(Value::List(out))
 }
 
+/// A tool result can hold the text parts of the Responses API, as Open WebUI keeps its results in that form.
+fn tool_text_parts(content: Option<&Value>) -> Option<Value> {
+    let parts = content?.as_list()?;
+    let kind = |part: &Value| matches!(part.get("type").and_then(Value::as_str), Some("input_text" | "output_text"));
+    if !parts.iter().any(kind) {
+        return None;
+    }
+    let text = |part: &Value| match part {
+        Value::Dict(fields) if kind(part) => {
+            let mut fields = fields.clone();
+            fields.insert("type".into(), Value::str("text"));
+            Value::Dict(fields)
+        }
+        _ => part.clone(),
+    };
+    Some(Value::List(parts.iter().map(text).collect()))
+}
+
 /// tool_requests.normalize_message
 pub fn normalize_message(
     item: &Value,
@@ -156,7 +176,12 @@ pub fn normalize_message(
         allowed.push("tool_call_id");
         allowed.push("name");
     }
-    let mut extra: Vec<&String> = item.keys().filter(|k| !allowed.contains(&k.as_str())).collect();
+    // Client libraries write each field of their message type: null, or an empty list of annotations.
+    let empty = |key: &str, value: &Value| {
+        value.is_null() || (key == "annotations" && value.as_list().is_some_and(|list| list.is_empty()))
+    };
+    let mut extra: Vec<&String> =
+        item.iter().filter(|(k, v)| !allowed.contains(&k.as_str()) && !empty(k, v)).map(|(k, _)| k).collect();
     extra.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
     if !extra.is_empty() {
         let mut names: Vec<String> = extra.iter().take(8).map(|n| n.chars().take(64).collect()).collect();
@@ -210,14 +235,20 @@ pub fn normalize_message(
     }
     let reasoning = texts.first().cloned().unwrap_or_default();
     let calls = match item.get("tool_calls") {
+        None | Some(Value::Null) => None,
         Some(v) => Some(history_calls(v)?),
-        None => None,
     };
     let has_calls = calls.as_ref().is_some_and(|c| !c.is_empty());
-    let content = if role == "assistant" && has_calls && item.get("content").is_none_or(Value::is_null) {
+    let empty = match item.get("content") {
+        None | Some(Value::Null) => (role == "assistant" && has_calls) || role == "tool",
+        Some(Value::List(parts)) => role == "tool" && parts.is_empty(),
+        _ => false,
+    };
+    let content = if empty {
         Value::str("")
     } else {
-        message_content(item.get("content"), role, vision, images)?
+        let parts = if role == "tool" { tool_text_parts(item.get("content")) } else { None };
+        message_content(parts.as_ref().or(item.get("content")), role, vision, images)?
     };
     let mut result = dict! {"role" => role, "content" => crate::validation::json_value(&content, "messages")?,
     "reasoning_content" => crate::validation::json_value(&Value::Str(reasoning), "messages")?};
@@ -232,8 +263,8 @@ pub fn normalize_message(
             }
             _ => return Err(ApiError::param(format!("{place} (tool) needs a tool_call_id."), "messages")),
         }
-        if item.contains_key("name") {
-            result.insert("name".into(), Value::Str(function_name(item.get("name"), "messages")?));
+        if let Some(name) = item.get("name").filter(|name| !name.is_null()) {
+            result.insert("name".into(), Value::Str(function_name(Some(name), "messages")?));
         }
     }
     Ok(Value::Dict(result))

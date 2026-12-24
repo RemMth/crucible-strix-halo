@@ -31,6 +31,14 @@ if os.environ.get("FAKE_PID_FILE"):
 ready = dict(event="ready", context=contexts[0], streams=len(contexts), prefill_rows=rows, slot_contexts=contexts,
              protocol="batch-v1", prefill_interleave=True, cache_tail=True, model=dict(arch="qwen4_exp", vocab=248320, eos=248044, layers=48, hidden=2560))
 if state_disk: ready["state_disk"] = True
+# FAKE_APPEND=1: the engine holds a request at pause_at and takes op append. FAKE_APPEND=refuse refuses each append that
+# has a request (the request stays held).
+append_mode = os.environ.get("FAKE_APPEND", "")
+if append_mode: ready["append"] = True
+# FAKE_FORK=1: an open with fork_from copies a request that just ended its prompt, so its prefill runs no row.
+# FAKE_FORK=cold takes the field and opens an ordinary request.
+fork_mode = os.environ.get("FAKE_FORK", "")
+if fork_mode: ready["fork"] = True
 # FAKE_FIT=STEP (cache, streams or context): the engine's start-time memory fit changed the layout (memory stage 2,
 # engine/serve/batched_serve.h BatchFitJson). The requested values come from the arguments; FAKE_SLOT_CONTEXTS is the
 # fitted layout and FAKE_FIT_CACHE_MIB the fitted cache budget. FAKE_FIT_REQUESTED=JSON replaces the requested object.
@@ -217,6 +225,46 @@ def dead_end(id, state, where):
     return failed
 
 
+def end_events(id, state):
+    """The events that end the passes of a request after a token: done at max_tokens, held at pause_at."""
+    if state["count"] == state["request"]["max_tokens"]:
+        del active[id]
+        return [done_event(id, state)]
+    if state["count"] == state["request"].get("pause_at"):
+        state["held"] = True
+        return [dict(event="held", request_id=id, slot_generation=state["generation"])]
+    return []
+
+
+def append_tokens(command):
+    """Op append: lift the pause, or continue the slot with a longer token list."""
+    id = command["request_id"]
+    state = active[id]
+    assert state.pop("held"), "append of a request that is not held"
+    if "request" not in command:
+        del state["request"]["pause_at"]
+        return []
+    if append_mode == "refuse":
+        state["held"] = True
+        return [dict(event="error", request_id=id, slot_generation=state["generation"], recoverable=True,
+                     error="kv_pool_busy: unified KV pool active pages full")]
+    request = command["request"]
+    ids = state["request"]["ids"] + state["output"]
+    assert len(request["ids"]) > len(ids) and request["ids"][:len(ids)] == ids, "append does not extend the slot"
+    prompts[id] = request["ids"]
+    state.update(request=request, token=request["ids"][-1], count=0, cursor=len(ids) - 1, cached=len(ids) - 1, output=[])
+    return [dict(event="opened", request_id=id, slot_generation=state["generation"], slot_context=contexts[state["slot"]],
+                 cached_tokens=len(ids) - 1)]
+
+
+def next_token(id, state):
+    assert not state.get("held"), "a pass of a held request"
+    state["token"] += 1
+    state["count"] += 1
+    state["output"].append(state["token"])
+    return dict(event="token", request_id=id, slot_generation=state["generation"], id=state["token"])
+
+
 def done_event(id, state):
     if state_disk: finished_prompts.append(list(state["request"]["ids"]))
     event = dict(event="done", request_id=id, slot_generation=state["generation"],
@@ -354,12 +402,9 @@ for line in sys.stdin:
                     part.extend(failed)
                     live.remove(id)
                     continue
-                decoder["token"] += 1
-                decoder["count"] += 1
-                part.append(dict(event="token", request_id=id, slot_generation=decoder["generation"], id=decoder["token"]))
-                if decoder["count"] == decoder["request"]["max_tokens"]:
-                    part.append(done_event(id, decoder))
-                    del active[id]
+                part.append(next_token(id, decoder))
+                if ended := end_events(id, decoder):
+                    part.extend(ended)
                     live.remove(id)
             for event in part: print(json.dumps(event), flush=True)
             if os.environ.get("FAKE_PART_MODE") != "missing-boundary":
@@ -389,17 +434,25 @@ for line in sys.stdin:
             cached = len(ends[slot]) if repeats(slot) else 0
             ends[slot] = list(request["ids"])
         if state_disk: cached = max(cached, staged.pop(tuple(request["ids"]), 0))
+        if "fork_from" in command or "fork_children" in command:
+            assert fork_mode, "a fork field for an engine that has no fork"
+        if "fork_from" in command:
+            donor = active[command["fork_from"]]
+            assert donor["count"] == 1 and donor["request"]["ids"] == request["ids"], "the donor left its prompt end"
+            if fork_mode == "1": cached = len(request["ids"])
         if log:
             with open(log, "a") as file: file.write(f"{command['request_id']} {contexts[slot]}\n")
         prompts[command["request_id"]] = request["ids"]
         images = request.get("images", [])
-        active[command["request_id"]] = dict(request=request, token=request["ids"][-1], count=0, generation=generation,
+        active[command["request_id"]] = dict(request=request, token=request["ids"][-1], count=0, generation=generation, output=[],
                                              cursor=cached, slot=slot, cached=cached, cache_key=key,
                                              slices=SLICES_PER_IMAGE * len(images), slot_resume=resumed)
         opened = dict(event="opened", request_id=command["request_id"], slot_generation=generation,
                       slot_context=contexts[slot], cached_tokens=cached)
         if images: opened["vision_slices"] = SLICES_PER_IMAGE * len(images)
         events.append(opened)
+    elif op == "append":
+        events.extend(append_tokens(command))
     elif op == "spec_step":
         # A fixed window of three tokens, cut at max_tokens, stands in for draft and verify.
         id = command["request_id"]
@@ -409,14 +462,10 @@ for line in sys.stdin:
             if failed := dead_end(id, state, op):
                 events.extend(failed)
                 break
-            state["token"] += 1
-            state["count"] += 1
-            events.append(dict(event="token", request_id=id, slot_generation=state["generation"], id=state["token"]) |
-                          counts)
+            events.append(next_token(id, state) | counts)
             counts = {}
-            if state["count"] == state["request"]["max_tokens"]:
-                events.append(done_event(id, state))
-                del active[id]
+            if ended := end_events(id, state):
+                events.extend(ended)
                 break
     elif op == "close":
         del active[command["request_id"]]
@@ -468,14 +517,10 @@ for line in sys.stdin:
                 if failed := dead_end(id, state, op):
                     events.extend(failed)
                     break
-                state["token"] += 1
-                state["count"] += 1
-                events.append(dict(event="token", request_id=id, slot_generation=state["generation"], id=state["token"]) |
-                              counts)
+                events.append(next_token(id, state) | counts)
                 counts = {}
-                if state["count"] == state["request"]["max_tokens"]:
-                    events.append(done_event(id, state))
-                    del active[id]
+                if ended := end_events(id, state):
+                    events.extend(ended)
                     break
     for event in events: print(json.dumps(event), flush=True)
     boundary = dict(event="batch_end", op=op)

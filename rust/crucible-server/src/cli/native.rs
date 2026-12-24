@@ -517,6 +517,8 @@ impl Startup for NativeStartup {
         o.min_thinking_tokens = kw_int(&call, "min_thinking_tokens").unwrap_or(0);
         o.stream_tool_calls = kw_bool_opt(&call, "stream_tool_calls").unwrap_or(o.stream_tool_calls);
         o.end_of_turn_guard = kw_bool_opt(&call, "end_of_turn_guard").unwrap_or(o.end_of_turn_guard);
+        o.thinking_loop_guard = kw_bool_opt(&call, "thinking_loop_guard").unwrap_or(o.thinking_loop_guard);
+        o.tool_call_retry = kw_bool_opt(&call, "tool_call_retry").unwrap_or(o.tool_call_retry);
         o.max_requests_per_client = kw_int(&call, "max_requests_per_client").unwrap_or(0);
         o.vision = match kw_obj(&call, "vision") {
             Some(NativeObj::Vision(v)) => Some(v.clone()),
@@ -558,6 +560,24 @@ impl Startup for NativeStartup {
         };
         let backend: Arc<dyn Backend> = Arc::new(BackendRef(backend));
         Ok(NativeObj::Service(Arc::new(Service::new(backend, tokenizer, o, api_key, capture, Arc::new(StderrLog)))))
+    }
+    fn set_identity(
+        &mut self,
+        service: &NativeObj,
+        checkpoint: &str,
+        load_seconds: f64,
+        runtime_flags: Value,
+    ) -> R<()> {
+        let NativeObj::Service(service) = service else { return Err(Raised::native("TypeError", "not a service")) };
+        let ckpt = std::path::Path::new(checkpoint);
+        let resolved = if ckpt.is_absolute() { ckpt.to_path_buf() } else { self.cwd().join(ckpt) };
+        let state = Arc::new(crate::identity::IdentityState::new(&resolved, load_seconds, runtime_flags));
+        service.set_identity(state);
+        Ok(())
+    }
+    fn advertised_models(&mut self, service: &NativeObj) -> R<Vec<String>> {
+        let NativeObj::Service(service) = service else { return Err(Raised::native("TypeError", "not a service")) };
+        Ok(service.advertised_models())
     }
     fn handler_for(&mut self, service: &NativeObj) -> R<NativeObj> {
         Ok(service.clone())
@@ -646,7 +666,13 @@ impl Startup for NativeStartup {
     fn server_close(&mut self, server: &NativeObj) -> R<()> {
         let s = server_of(server)?;
         s.server.stop.store(true, Ordering::SeqCst);
+        if let Some(identity) = s.server.service.identity() {
+            identity.stop();
+        }
         join(&s);
+        if let Some(identity) = s.server.service.identity() {
+            identity.stop();
+        }
         s.listener.lock().unwrap_or_else(|e| e.into_inner()).take();
         Ok(())
     }
@@ -691,6 +717,18 @@ impl Backend for BackendRef {
         gone: &mut dyn FnMut() -> bool,
     ) -> crate::error::Res<crate::traits::JobRef> {
         self.0.submit_checked(ids, request, options, gone)
+    }
+    fn submit_choices(
+        &self,
+        ids: &[i64],
+        requests: &[crate::request::Request],
+        options: &crucible_chat::Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> crate::error::Res<Vec<crate::traits::JobRef>> {
+        self.0.submit_choices(ids, requests, options, gone)
+    }
+    fn choice_slots(&self) -> i64 {
+        self.0.choice_slots()
     }
     fn has_continue_job(&self) -> bool {
         self.0.has_continue_job()
@@ -754,6 +792,18 @@ impl Backend for BackendRef {
     }
     fn kv_pool_snapshot(&self) -> Option<crucible_chat::Dict> {
         self.0.kv_pool_snapshot()
+    }
+    fn pending_tokens(&self) -> i64 {
+        self.0.pending_tokens()
+    }
+    fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+        self.0.prom_counters()
+    }
+    fn kv_pool_release(&self, target_segments: u32) -> crate::error::Res<Option<crucible_chat::Dict>> {
+        self.0.kv_pool_release(target_segments)
+    }
+    fn engine_identity(&self) -> Option<crate::traits::EngineIdentity> {
+        self.0.engine_identity()
     }
 }
 
@@ -1192,6 +1242,15 @@ mod tests {
             fn kv_pool_snapshot(&self) -> Option<crucible_chat::Dict> {
                 Some(crate::dict! {"object" => "crucible.kv_pool", "supported" => true})
             }
+            fn pending_tokens(&self) -> i64 {
+                42
+            }
+            fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+                crate::metrics_prom::CounterSnapshot { requests: 7, prompt_tokens: 11, ..Default::default() }
+            }
+            fn kv_pool_release(&self, target: u32) -> crate::error::Res<Option<crucible_chat::Dict>> {
+                Ok(Some(crate::dict! {"target_segments" => i64::from(target)}))
+            }
         }
         impl ServeBackend for OutcomeSpy {
             fn last_event_at(&self) -> f64 {
@@ -1229,5 +1288,11 @@ mod tests {
         );
         let snap = wrapped.kv_pool_snapshot().expect("BackendRef must forward kv_pool_snapshot");
         assert_eq!(snap.get("object").and_then(Value::as_str), Some("crucible.kv_pool"));
+        assert_eq!(wrapped.pending_tokens(), 42, "BackendRef must forward pending_tokens");
+        let counters = wrapped.prom_counters();
+        assert_eq!(counters.requests, 7, "BackendRef must forward prom_counters");
+        assert_eq!(counters.prompt_tokens, 11, "BackendRef must forward prom_counters");
+        let released = wrapped.kv_pool_release(3).ok().flatten().expect("BackendRef must forward kv_pool_release");
+        assert!(matches!(released.get("target_segments"), Some(Value::Int(3))));
     }
 }

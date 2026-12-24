@@ -364,6 +364,7 @@ struct KvPagePoolConfig {
   uint32_t min_segments = 1;
   uint32_t initial_segments = 0;
   uint32_t max_segments = 1;
+  double cold_max_idle_seconds = 0.0;  // Idle contraction can evict cold pages this old. 0: never.
   SpillBudgetConfig spill{};
 };
 
@@ -408,6 +409,11 @@ struct CowCopyDesc {
   uint32_t partial_len = 0;
 
   bool operator==(const CowCopyDesc&) const = default;
+};
+
+struct TailPrivateResult {
+  bool ok = false;
+  std::optional<CowCopyDesc> cow_copy;
 };
 
 struct EnqueuedSpillDesc {
@@ -536,15 +542,38 @@ class KvPagePool {
 
   // The timer and the retirement decision must use the same occupancy threshold (#176).
   bool WithinIdleShrinkCap() const noexcept {
-    const uint32_t occupied = counts_.active_unique_pages + counts_.cold_cached_pages;
+    const uint32_t occupied = counts_.active_unique_pages + counts_.cold_cached_pages - expired_cold_pages_;
     return AllocatedSegments() > min_segments_ && occupied <= TailSegmentId() * pages_per_segment_ / 2;
   }
 
   bool CanIdleShrinkTailSegment() const noexcept {
-    if (!WithinIdleShrinkCap() || TailSegmentColdPages() != 0 || retiring_seg_) return false;
-    // In-flight spills can leave too few free destinations. Never evict a prefix to relocate active pages.
+    if (!WithinIdleShrinkCap() || retiring_seg_) return false;
     const auto& tail = segments_.back();
+    if (tail.pages_cold != tail.pages_expired) return false;
+    // In-flight spills can leave too few free destinations. Never evict a prefix to relocate active pages.
     return counts_.free_pages - tail.pages_free >= tail.pages_active;
+  }
+
+  // With an age limit, an idle pool releases all unused segments at once, not one per delay. Active requests would
+  // wait for the whole release, so they keep the old pace.
+  bool IdleShrinkReleasesAll() const noexcept { return config_.cold_max_idle_seconds > 0.0 && sequences_.empty(); }
+  uint32_t ExpiredColdPages() const noexcept { return expired_cold_pages_; }
+
+  // #297: marks the cold pages that no request used for cold_max_idle_seconds. Marked pages stay cached until idle
+  // contraction or an allocation needs them. The age counts from the first call that sees the page cold, so a page
+  // never expires early. The scan reads each page, so it runs at most once a second.
+  void ExpireColdPages(double now_s) noexcept {
+    if (config_.cold_max_idle_seconds <= 0.0 || now_s - last_expire_scan_s_ < 1.0) return;
+    last_expire_scan_s_ = now_s;
+    for (size_t pid = 0; pid < pages_.size(); ++pid) {
+      PageDesc& page = pages_[pid];
+      if (page.state != PageState::ColdCached || page.expired) continue;
+      if (page.cold_since_s < 0.0) page.cold_since_s = now_s;
+      if (now_s - page.cold_since_s < config_.cold_max_idle_seconds) continue;
+      page.expired = true;
+      ++expired_cold_pages_;
+      ++SegmentForPage(static_cast<int32_t>(pid)).pages_expired;
+    }
   }
 
   bool CanShrinkTailSegment() const noexcept {
@@ -891,6 +920,36 @@ class KvPagePool {
     return true;
   }
 
+  // Gives a forked sequence its own partial tail page. An engine writes decode rows into the bound tail before
+  // AppendTokens commits them, so two sequences must not decode on one tail. The caller copies the rows of cow_copy
+  // before the next write. When no page is free, ok is false and the tail stays shared.
+  TailPrivateResult MakeTailPrivate(uint64_t seq_id, PoolClock clock) {
+    TailPrivateResult res;
+    const auto it = sequences_.find(seq_id);
+    if (it == sequences_.end()) return res;
+    ActiveSequence& seq = it->second;
+    if (seq.partial_tokens == 0) {
+      res.ok = true;
+      return res;
+    }
+    const int32_t old_tail_id = seq.page_ids.back();
+    {
+      const PageDesc& tail = pages_[static_cast<size_t>(old_tail_id)];
+      if (tail.active_ref == 1 && tail.tree_node == kInvalidTreeNode) {
+        res.ok = true;
+        return res;
+      }
+    }
+    if (uint64_t(AllocatableFreePages()) + uint64_t(counts_.cold_cached_pages) == 0) return res;
+    const std::vector<int32_t> fresh = AllocateUrgentPages(1, clock);
+    if (fresh.empty()) return res;
+    const int32_t tail_id = fresh.front();
+    CopyPartialTail(seq, tail_id);
+    res.ok = true;
+    res.cow_copy = CowCopyDesc{old_tail_id, tail_id, seq.partial_tokens};
+    return res;
+  }
+
   // Calculates exact pages required for AppendTokens (worst case before deduplication of full blocks).
   std::optional<uint32_t> PagesNeededToAppend(uint64_t seq_id, size_t new_token_count) const noexcept {
     const auto it = sequences_.find(seq_id);
@@ -963,15 +1022,7 @@ class KvPagePool {
       PageDesc& old_tail = pages_[static_cast<size_t>(old_tail_id)];
       if (old_tail.active_ref > 1 || old_tail.tree_node != kInvalidTreeNode) {
         const int32_t cow_page = fresh[fresh_idx++];
-        PageDesc& dst = pages_[static_cast<size_t>(cow_page)];
-        dst.partial_len = seq.partial_tokens;
-        std::copy(old_tail.partial_tokens.begin(),
-                  old_tail.partial_tokens.begin() + static_cast<std::ptrdiff_t>(seq.partial_tokens),
-                  dst.partial_tokens.begin());
-        seq.page_ids.back() = cow_page;
-        seq.mapping_generation = ++mapping_nonce_;
-        ReleaseActivePage(old_tail_id, /*keep_in_cache=*/true);
-        ++stats_.cow_copies;
+        CopyPartialTail(seq, cow_page);
         ++res.cow_copies;
         ++res.allocated_pages;
         res.cow_copy = CowCopyDesc{old_tail_id, cow_page, seq.partial_tokens};
@@ -1211,6 +1262,7 @@ class KvPagePool {
       return true;
     }
 
+    RestartColdAge(parent);
     // Only cold leaves can be evicted. Pinning the parent protects the entire ancestor chain.
     const bool pin_parent = parent != kInvalidTreeNode && AllocatableFreePages() == 0;
     if (pin_parent) PinTreeNodeActive(parent, /*promote=*/false);
@@ -1354,6 +1406,7 @@ class KvPagePool {
     out.spill_decision = decision;
 
     if (decision == SpillDecision::Enqueue) {
+      ClearColdAge(page_id);
       page.state = PageState::Spilling;
       --counts_.cold_cached_pages;
       ++counts_.spilling_pages;
@@ -1513,8 +1566,17 @@ class KvPagePool {
       }
     }
 
+    uint32_t seen_expired = 0;
+    std::vector<uint32_t> segment_expired(segments_.size(), 0);
     for (uint32_t pid = 0; pid < counts_.total_pages; ++pid) {
       const PageDesc& p = pages_[pid];
+      if (p.state != PageState::ColdCached && (p.expired || p.cold_since_s >= 0.0)) {
+        throw std::logic_error("page outside ColdCached has a cold age");
+      }
+      if (p.expired) {
+        ++seen_expired;
+        ++segment_expired[pid / pages_per_segment_];
+      }
       if (p.active_ref != computed_refs[pid]) {
         throw std::logic_error("active_ref does not equal exact active sequence count");
       }
@@ -1553,6 +1615,10 @@ class KvPagePool {
         seen_cold != counts_.cold_cached_pages || seen_spilling != counts_.spilling_pages) {
       throw std::logic_error("cached PoolCounts disagree with page scan");
     }
+
+    bool expired_ok = seen_expired == expired_cold_pages_;
+    for (size_t s = 0; s < segments_.size(); ++s) expired_ok &= segments_[s].pages_expired == segment_expired[s];
+    if (!expired_ok) throw std::logic_error("expired page counts disagree with page scan");
 
     if (segments_.size() * size_t(pages_per_segment_) != size_t(counts_.total_pages)) {
       throw std::logic_error("segment count * pages_per_segment disagrees with total_pages");
@@ -1612,6 +1678,13 @@ class KvPagePool {
       if (p.state != PageState::Active && p.state != PageState::ColdCached) {
         throw std::logic_error("alive tree node points to Free or Spilling page");
       }
+      if (n.parent != kInvalidTreeNode) {
+        // Eviction of an expired page takes its descendants, so they must be expired too.
+        const PageDesc& up = pages_[static_cast<size_t>(nodes_[n.parent].page_id)];
+        if ((up.expired && !p.expired) || (up.cold_since_s >= 0.0 && (p.cold_since_s < 0.0 || p.cold_since_s > up.cold_since_s))) {
+          throw std::logic_error("prefix page is older than its descendant");
+        }
+      }
       if (n.gdp_checkpoint.has_value()) {
         ++gdp_count;
         gdp_bytes = KvSaturatingAdd(gdp_bytes, n.gdp_checkpoint->bytes);
@@ -1660,6 +1733,8 @@ class KvPagePool {
     uint32_t active_ref = 0;
     uint32_t tree_node = kInvalidTreeNode;
     uint32_t partial_len = 0;
+    double cold_since_s = -1.0;  // First ExpireColdPages call that saw this page cold.
+    bool expired = false;
     std::array<int32_t, kKvPageTokens> partial_tokens{};
   };
 
@@ -1750,6 +1825,7 @@ class KvPagePool {
     uint32_t pages_cold = 0;
     uint32_t pages_spilling = 0;
     uint32_t pages_free = 0;
+    uint32_t pages_expired = 0;  // Part of pages_cold.
     std::vector<int32_t> free_list;
   };
 
@@ -1820,6 +1896,7 @@ class KvPagePool {
       const SpillDecision decision =
           spill_budget_.TryEnqueue(config_.page_bytes, clock.now_s, clock.day_id, clock.nvme_temp_c, ticket);
       if (decision == SpillDecision::Enqueue) {
+        ClearColdAge(page_id);
         page.state = PageState::Spilling;
         --counts_.cold_cached_pages;
         ++counts_.spilling_pages;
@@ -1894,6 +1971,7 @@ class KvPagePool {
     if (promote) PromoteNode(node_id);
     PageDesc& page = pages_[static_cast<size_t>(node.page_id)];
     if (page.state == PageState::ColdCached) {
+      ClearColdAge(node.page_id);
       page.state = PageState::Active;
       --counts_.cold_cached_pages;
       ++counts_.active_unique_pages;
@@ -2021,7 +2099,28 @@ class KvPagePool {
     return evicted_gdp;
   }
 
+  // Each transition out of ColdCached calls this, so the next cold period starts at age 0.
+  void ClearColdAge(int32_t page_id) noexcept {
+    PageDesc& page = pages_[static_cast<size_t>(page_id)];
+    page.cold_since_s = -1.0;
+    if (!page.expired) return;
+    page.expired = false;
+    --expired_cold_pages_;
+    --SegmentForPage(page_id).pages_expired;
+  }
+
+  // #297: a reload uses the whole prefix, so its ancestors must not expire before the new page. No ancestor is older
+  // than its descendants, so the walk can stop at the first page without an age.
+  void RestartColdAge(uint32_t node_id) noexcept {
+    for (; node_id != kInvalidTreeNode; node_id = nodes_[node_id].parent) {
+      const int32_t page_id = nodes_[node_id].page_id;
+      if (pages_[static_cast<size_t>(page_id)].cold_since_s < 0.0) return;
+      ClearColdAge(page_id);
+    }
+  }
+
   void TransitionColdToFree(int32_t page_id) noexcept {
+    ClearColdAge(page_id);
     PageDesc& page = pages_[static_cast<size_t>(page_id)];
     page.state = PageState::Free;
     page.active_ref = 0;
@@ -2033,6 +2132,19 @@ class KvPagePool {
     --seg.pages_cold;
     ++seg.pages_free;
     seg.free_list.push_back(page_id);
+  }
+
+  // Puts the partial tail tokens of seq into the fresh page and drops its reference to the old tail.
+  void CopyPartialTail(ActiveSequence& seq, int32_t fresh_page) {
+    const int32_t old_page = seq.page_ids.back();
+    const PageDesc& src = pages_[static_cast<size_t>(old_page)];
+    PageDesc& dst = pages_[static_cast<size_t>(fresh_page)];
+    dst.partial_len = seq.partial_tokens;
+    std::copy_n(src.partial_tokens.begin(), seq.partial_tokens, dst.partial_tokens.begin());
+    seq.page_ids.back() = fresh_page;
+    seq.mapping_generation = ++mapping_nonce_;
+    ReleaseActivePage(old_page, /*keep_in_cache=*/true);
+    ++stats_.cow_copies;
   }
 
   void ReleaseActivePage(int32_t page_id, bool keep_in_cache) {
@@ -2106,6 +2218,8 @@ class KvPagePool {
   PoolCounts counts_{};
   PoolStats stats_{};
   double last_shrink_log_s_ = -std::numeric_limits<double>::infinity();
+  double last_expire_scan_s_ = -std::numeric_limits<double>::infinity();
+  uint32_t expired_cold_pages_ = 0;  // Part of counts_.cold_cached_pages.
 
   uint32_t pages_per_segment_ = 0;
   uint32_t min_segments_ = 1;

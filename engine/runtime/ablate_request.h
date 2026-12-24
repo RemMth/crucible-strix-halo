@@ -23,4 +23,21 @@ inline StateTenant AblatedTenant(const StateTenant& tenant) {
   sha.Update(tenant.data(), tenant.size());
   return sha.Digest();
 }
+// FP16 prefill residuals stay enabled whenever the pass itself executes no ablation write-backs:
+// stock passes under --ablate-mode request, and MTP warm-up passes (li >= kLayers) under both
+// request-mode and process-wide --ablate. Ablated trunk passes always use FP32 pf_H_.
+inline constexpr bool PrefillFp16ResidualAllowed(bool abl_loaded, bool abl_request, bool pass_ablated) {
+  (void)abl_request;
+  return !abl_loaded || !pass_ablated;
+}
+// Homogeneous prompt bursts can use PrefillBatch under both request-mode and process-wide ablation
+// (PrefillBlockBatch mirrors PrefillBlock's ablation write guards). Process-wide loop adapters stay
+// on single-slot prefill.
+inline constexpr bool PrefillBatchAllowedByAddons(bool abl_loaded, bool abl_request,
+                                                  bool loop_loaded, bool loop_request) {
+  (void)abl_loaded;
+  (void)abl_request;
+  if (loop_loaded && !loop_request) return false;
+  return true;
+}
 }  // namespace crucible

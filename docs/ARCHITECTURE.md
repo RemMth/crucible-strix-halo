@@ -13,14 +13,15 @@ Commit hashes in the comments and in `docs/BENCHMARKS.md` name that history. The
 ## Overview
 
 Crucible is an inference engine for AMD Strix Halo (gfx1151).
-It runs six bundled model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode),
+It runs seven bundled model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode),
 Qwen4-35B-A3B (EXL3 and FP8 checkpoints; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)),
 GLM-5.3-Flash ([GLM-5.3-Flash](GLM5.md)), Inkling 2 Mini,
-DeepSeek-V4.1-Flash ([DeepSeek-V4.1-Flash design](DEEPSEEK_V41_DESIGN.md)), and
-NemoChonk-Nano-95B-A7B ([NemoChonk Nano design](NEMOCHONK_DESIGN.md)).
+DeepSeek-V4.1-Flash ([DeepSeek-V4.1-Flash design](DEEPSEEK_V41_DESIGN.md)),
+NemoChonk-Nano-95B-A7B ([NemoChonk Nano design](NEMOCHONK_DESIGN.md)), and
+Muse-Glimmer-1.5-30B ([Muse-Glimmer-1.5-30B](models/muse-glimmer.md)).
 It has two parts:
 
-- The engine plugins: C++20 and HIP shared libraries (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, and `libcrucible_nemochonk.so`) loaded in-process through `crucible_plugin_v1`.
+- The engine plugins: C++20 and HIP shared libraries (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`, `libcrucible_glm5next.so`, `libcrucible_inkling2.so`, `libcrucible_deepseekv41.so`, `libcrucible_nemochonk.so`, and `libcrucible_muse_glimmer.so`) loaded in-process through `crucible_plugin_v1`.
 - The unified binary: a zero-Python Rust binary (`rust/crucible-server`, `crucible serve`) speaking the OpenAI Chat Completions, Responses, and Anthropic Messages APIs on `127.0.0.1`.
 
 The request path, from HTTP to the kernels and back:
@@ -94,6 +95,7 @@ Each module has one row in the table.
 | `engine/layers/kernels/` | layers/kernels | 2 | `engine/layers/kernels/README.md` | Prefill GDN, QSA, HC, MoE, vision device code |
 | `engine/model/flashnext/` | model/flashnext | 3 | `engine/model/flashnext/README.md` | Config, weights, tensor names, state layout |
 | `engine/model/inkling2/` | model/inkling2 | 3 | `engine/model/inkling2/README.md` | Inkling 2 Mini geometry, pack validation, CPU oracle, state layout |
+| `engine/model/muse_glimmer/` | model/muse_glimmer | 3 | `engine/model/muse_glimmer/README.md` | Meta Muse-Glimmer-1.5-30B geometry, EXL3/dense CPU oracle, Wave32 HIP kernels, and DFlash 2 drafter |
 | `engine/model/glm5next/` | model/glm5next | 3 | `engine/model/glm5next/README.md` | GLM-5.3-Flash geometry, config validation, 128 GB UMA planner, CPU text and vision reference |
 | `engine/model/deepseekv41/` | model/deepseekv41 | 3 | `engine/model/deepseekv41/README.md` | DeepSeek-V4.1-Flash geometry, config validation, 128 GiB UMA planner, SSD Engram reader, CPU reference, and Wave32 HIP kernels |
 | `engine/model/nemochonk/` | model/nemochonk | 3 | `engine/model/nemochonk/README.md` | Nano Preview checkpoint, text model, MTP, CPU reference and HIP kernels |
@@ -215,6 +217,20 @@ same tokens. A request that repeats a whole prompt at a saved end point runs no 
 that saved the checkpoint, not the bits of a cold prefill. `CRUCIBLE_EXACT` and `CRUCIBLE_EXACT_RESUME` do not change
 this. A request with `cache_control: "bypass"` always runs a cold prefill.
 
+An append to a held slot (`batch-v1`, see [the server guide](SERVER.md#held-requests-and-append)) also continues from the
+rows that the decode path wrote. It gives the bits that a slot resume at the same token gives.
+After a thought with an expert route (`think_moe_top_k`), the held rows keep that route and the answer runs with the native one.
+Flash-Next and Qwen4 then keep the later pages of the slot private, because the KV pool files them under the thought's tenant.
+With `CRUCIBLE_EXACT=1`, Flash-Next and Qwen4 do not report `append`, so the server starts a new job there and keeps the
+bits of a cold prefill. Mistral 5 Nano reports it in both modes, because its exact decode rows have the bits of its prefill.
+
+A fork (`batch-v1`, see [the server guide](SERVER.md#forks)) copies a slot at the end of its prompt, before its first decode step.
+The copy shares the full KV pages by reference (`KvPagePool::ForkSequence`) and gets its own partial page (`MakeTailPrivate`), so neither slot
+writes a page that the other one reads. The engine copies the recurrent state and the last prompt logits between the slots on the device.
+All rows come from the prefill of the source, so a copy gives the bits of a cold request with the same seed. The scheduler
+(`rust/crucible-server/src/sched/fork.rs`) keeps the other choices beside the queue until the first one has its first token. They hold no slot
+and no pages there, so requests with several choices cannot block each other.
+
 ## Speculative decoding
 
 The draft source is the MTP head of the checkpoint. An n-gram lookup can add drafts.
@@ -227,8 +243,8 @@ The draft source is the MTP head of the checkpoint. An n-gram lookup can add dra
 On Flash-Next, the acceptance rate changes the speed and does not change the output. On Qwen4-35B-A3B (`v0.42.9`
 release binary), greedy batched serving matched 32 of 32 requests at 1, 4, and 8 sessions (`--spec 0` and default
 speculation) on FP8, `4.08 bpw`, and `5.05 bpw`, and seeded sampled requests with default speculation matched at 4 vs 1
-sessions on FP8 and `4.08 bpw` (32 of 32). Known limit: `CRUCIBLE_SPEC_SPAN=13` on EXL3 `4.08 bpw` matched span 8 on 1
-of 32 requests (4 sessions still matched 1 session; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
+sessions on FP8 and `4.08 bpw` (32 of 32). Verify spans of 9 to 16 rows give the bits of an 8-row span on EXL3
+`4.08 bpw` (see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
 
 ## Exactness rules
 
@@ -243,8 +259,7 @@ The default build keeps these rules:
   sessions (`--spec 0` and default speculation) on FP8, `4.08 bpw`, and `5.05 bpw`, `gen --batch-list` B = 1..8 layer
   dumps matched single-stream `gen --chunk 8 --prefill 0` bit for bit (39 of 39 streams) on FP8, `5.05 bpw`, and
   `4.08 bpw`, and abliterated `5.05 bpw` (`B = 1..8`, 39 of 39), seeded sampled speculation (FP8 and `4.08 bpw`, 4 vs 1
-  sessions, 32 of 32), and 16K long-context batching (`5.05 bpw`, 4 streams) also matched. Known limit:
-  `CRUCIBLE_SPEC_SPAN=13` on EXL3 `4.08 bpw` matched span 8 on 1 of 32 requests (4 sessions still matched 1 session).
+  sessions, 32 of 32), and 16K long-context batching (`5.05 bpw`, 4 streams) also matched.
   In `v0.42.10`, the greedy batched server checks (`32/32` at 1, 4, and 8 sessions, `--spec 0` and default) stayed exact
   on `FP8`, `4.08 bpw`, and `5.05 bpw`, Turboderp `3.17 bpw` and `2.17 bpw` matched `32/32` at 1 and 4 sessions, and
   `tools/qwen4_batch_gate.py` (`Q4BATCH PASS`) adds a fail-closed Qwen4 batch exactness gate. See [Qwen4 batch exactness](QWEN4.md#batch-exactness).

@@ -12,7 +12,7 @@ use super::engine_messages::ENGINE_REJECTED;
 use super::error::{SchedError, SchedResult};
 use super::job::SchedJob;
 use super::lines::{self, LineSink, StderrSink};
-use super::link::{EngineLink, SubprocessLink};
+use super::link::{stop_cause, EngineLink, SubprocessLink};
 use super::sync::{lock, Event};
 use crate::error::Res;
 use crate::request::Request;
@@ -68,7 +68,10 @@ pub fn serial_arguments(o: &SerialOptions) -> Vec<String> {
     let mut arguments =
         vec![o.executable.clone(), "serve".into(), o.checkpoint.clone(), "--ctx".into(), o.context.to_string()];
     let checkpoint = std::path::Path::new(&o.checkpoint);
-    if o.conversation_cache_mib != 0 || crate::cli::formats::is_qwen4(checkpoint) || crate::cli::formats::is_flashnext(checkpoint) {
+    if o.conversation_cache_mib != 0
+        || crate::cli::formats::is_qwen4(checkpoint)
+        || crate::cli::formats::is_flashnext(checkpoint)
+    {
         arguments.extend(["--conversation-cache-mib".to_string(), o.conversation_cache_mib.to_string()]);
     }
     if let Some(prefill) = o.prefill {
@@ -86,12 +89,14 @@ pub struct EngineBackend {
     pub process: Arc<SubprocessLink>,
     closer: Arc<Closer>,
     pub engine_arguments: Vec<String>,
+    pub load_seconds: Option<f64>,
     pub worker_done: Arc<Event>,
 }
 
 impl EngineBackend {
     /// EngineBackend(...): the engine process, the ready event and the worker thread. A failed start stops the engine.
     pub fn start(options: SerialOptions) -> SchedResult<Arc<EngineBackend>> {
+        let load_start = std::time::Instant::now();
         let environ = options.environ.clone().unwrap_or_else(os_environ);
         let checkpoint = Path::new(&options.checkpoint);
         let clock = options.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
@@ -140,12 +145,14 @@ impl EngineBackend {
         }
         lock(&shared.watch).measure_gaps = true;
         let worker_done = Arc::new(Event::new());
+        let load_seconds = Some(load_start.elapsed().as_secs_f64());
         let backend = Arc::new(EngineBackend {
             shared: shared.clone(),
             link: link.clone(),
             process,
             closer: closer.clone(),
             engine_arguments: arguments,
+            load_seconds,
             worker_done: worker_done.clone(),
         });
         let handle = std::thread::Builder::new().name("serial-worker".into()).spawn(move || {
@@ -212,8 +219,8 @@ pub fn serial_work(shared: &Shared, link: &dyn EngineLink) {
         shared.active_count.store(1, std::sync::atomic::Ordering::Relaxed);
         if let Err(error) = serial_run(shared, link, &job) {
             shared.emit(&lines::worker_error_line(&error));
-            shared.set_fatal(SERIAL_FAILED);
-            shared.deliver_waiting(&job, error_event(SERIAL_FAILED));
+            let cause = stop_cause(shared, &error, SERIAL_FAILED);
+            shared.deliver_waiting(&job, error_event(&cause));
         }
         shared.forget_job(&job);
         shared.active_count.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -256,9 +263,8 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
             event = error_event(ENGINE_REJECTED);
         }
         if kind.as_deref() == Some("done") && shared.config().log_prefix_cache {
-            let prompt_tokens = lines::int_of(event.get("prompt_tokens"))
-                .filter(|&p| p >= 0)
-                .unwrap_or_else(|| job.ids_len());
+            let prompt_tokens =
+                lines::int_of(event.get("prompt_tokens")).filter(|&p| p >= 0).unwrap_or_else(|| job.ids_len());
             let cached_tokens = lines::int_of(event.get("cached_tokens"))
                 .filter(|&c| c >= 0)
                 .map(|c| c.clamp(0, prompt_tokens))
@@ -313,6 +319,12 @@ impl Backend for EngineBackend {
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
     }
+    fn pending_tokens(&self) -> i64 {
+        self.shared.pending_tokens()
+    }
+    fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+        self.shared.prom.snapshot()
+    }
     fn trace_since(&self, since: f64) -> Res<Value> {
         Ok(Value::List(self.shared.trace.since(since).iter().map(|e| Value::Dict(e.to_dict())).collect()))
     }
@@ -345,5 +357,23 @@ impl Backend for EngineBackend {
     }
     fn model_info_vocab(&self) -> i64 {
         self.shared.config().model.vocab
+    }
+    fn engine_identity(&self) -> Option<crate::traits::EngineIdentity> {
+        let cfg = self.shared.config();
+        Some(crate::traits::EngineIdentity {
+            arch: cfg.model.arch.clone(),
+            vocab: cfg.model.vocab,
+            layers: cfg.model.layers,
+            hidden: cfg.model.hidden,
+            context: cfg.context,
+            streams: 1,
+            prefill_rows: None,
+            engine_id: cfg.engine_id.clone(),
+            kv_pool_op: false,
+            append_op: false,
+            constraint_ready: cfg.constraint_ready,
+            state_disk: false,
+            load_seconds: self.load_seconds,
+        })
     }
 }

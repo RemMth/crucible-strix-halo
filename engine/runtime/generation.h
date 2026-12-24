@@ -1,5 +1,6 @@
 // Resident requests accept a draft only when the serial target verifies it.
 #pragma once
+#include "../gfx1151/limits.h"
 #include "bounds.h"
 #include "draft_stop.h"
 #include "spec_span.h"
@@ -13,14 +14,13 @@
 #include <vector>
 
 namespace crucible {
-// Reuse the server's opt-in wide span only for high-confidence prompt copies.
-// Conversation snapshots keep their original eight-row layout.
+// The server's rule for the copy depth. Conversation snapshots keep their original eight-row layout.
 template <class Engine>
-int CopyDepth(Engine& eng, int lookup, bool allow_wide) {
+CopySpan RunCopySpan(Engine& eng, int lookup, bool allow_wide) {
   if constexpr (requires { eng.SpanRows(); }) {
-    if (allow_wide && lookup == kMaxRows - 1) return SpanDraftDepth(lookup, eng.SpanRows());
+    if (allow_wide) return CopySpan(lookup, eng.SpanRows());
   }
-  return lookup;
+  return CopySpan(lookup, kMaxRows);
 }
 
 // A wide verify can leave 13 pairs, but an MTP pass consumes at most eight.

@@ -3,9 +3,56 @@
 
 #include "kv_spill_io.h"
 
+#include <list>
 #include <unordered_set>
 
 namespace crucible {
+
+// Moves a resident checkpoint ID to the most-recently-used end of the host LRU.
+// Supports both map<id, list::iterator> (NemoChonk, GLM-5.3, DeepSeek-V4.1) and
+// map<id, Entry{data, lru_it}> (Qwen4 / Flash-Next).
+template <class IndexMap>
+inline bool TouchCheckpointLru(std::list<uint64_t>& lru, IndexMap& index, uint64_t cid) {
+  const auto it = index.find(cid);
+  if (it == index.end()) return false;
+  if constexpr (requires { it->second.lru_it; }) {
+    lru.splice(lru.end(), lru, it->second.lru_it);
+  } else {
+    lru.splice(lru.end(), lru, it->second);
+  }
+  return true;
+}
+
+// Drops off-grid checkpoints whose last full page left both the pool and the spill tier.
+// Sets prune_recheck when a page stays alive only on disk or in flight, because disk eviction
+// does not increment pool.Stats().cold_evictions.
+template <class OffGridList>
+inline size_t PruneOrphanedOffGridCheckpoints(const KvPagePool& pool,
+                                              nemochonk::KvPageSpillStore* spill_store,
+                                              OffGridList& off_grid_ckpts,
+                                              size_t& off_grid_used_bytes,
+                                              uint64_t& pruned_at_evictions,
+                                              bool& prune_recheck) {
+  const uint64_t evictions = pool.Stats().cold_evictions;
+  if (evictions == pruned_at_evictions && !prune_recheck) return 0;
+  pruned_at_evictions = evictions;
+  prune_recheck = false;
+  size_t removed = 0;
+  for (auto it = off_grid_ckpts.begin(); it != off_grid_ckpts.end();) {
+    if (!it->last_full_key.has_value() || pool.HasPrefixKey(*it->last_full_key)) {
+      ++it;
+    } else if (spill_store &&
+               (spill_store->HasPendingPage(*it->last_full_key) || spill_store->HasPage(*it->last_full_key))) {
+      prune_recheck = true;
+      ++it;
+    } else {
+      off_grid_used_bytes -= it->charge;
+      it = off_grid_ckpts.erase(it);
+      ++removed;
+    }
+  }
+  return removed;
+}
 
 // JSON null distinguishes unlimited from read-only without overflowing signed clients.
 inline std::string DailyBudgetJson(const SpillBudgetConfig& config) {
@@ -112,6 +159,18 @@ bool WaitForAdmissionSpills(KvPagePool& pool, nemochonk::KvPageSpillStore& store
     drained = true;
   }
   return drained;
+}
+
+// Gives each finished write back to the pool. The ledger then raises the daily count to the count of all engines on the
+// state folder, so running engines share one daily limit.
+template<class Admission>
+void CompleteSpills(KvPagePool& pool, Admission& admission, std::vector<nemochonk::CompletedSpill> done, PoolClock clock) {
+  for (auto& spill : done) {
+    if (spill.is_gdp || spill.page_id == kInvalidPageId) pool.CompleteAuxiliarySpill(spill.aux_ticket, spill.succeeded);
+    else admission.CompleteSpill(spill.page_id, spill.succeeded, clock);
+    // After the completion: it adds the bytes of this write, which the ledger has too.
+    if (spill.day_writes.day) pool.RestoreDailyWrittenBytes(spill.day_writes.day, spill.day_writes.bytes);
+  }
 }
 
 // A slow disk must not turn a clean stop into an unbounded sweep. Finish accepted jobs, but

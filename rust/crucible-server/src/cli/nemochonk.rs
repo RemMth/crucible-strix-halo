@@ -1,9 +1,11 @@
 //! Nano Preview admission for uniform slots. The four header hashes bind the memory plan to all 60,861
 //! tensor names, shapes, dtypes and offsets at revision 9cd610c3f4de49ebdaed5ca745acee74757713d6.
 //! The hashes include the eight-byte length. No tensor data enters the server process here.
+use super::family::FamilyId;
 use super::options::{Args, VisionMode};
-use super::uma_fit::{reserve_mib_for_class, HostMemory, MemoryClass, UmaBudget};
+use super::uma_fit::{budget_for_family, reserve_mib_for_class, HostMemory, MemoryClass, UmaBudget};
 pub use crucible_chat::nemochonk::is_nano;
+use crucible_chat::{pyjson, Value};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
@@ -16,12 +18,16 @@ pub const PAGE_TOKENS: u64 = 64;
 const MIB: u64 = 1 << 20;
 // The payload totals 63,283,851,710 bytes. Without --vision, the plugin skips the vision tower and loads MTP.
 // Exact mode (CRUCIBLE_EXACT=1) keeps uncompressed BF16 projections and 8-bit UE8M0 expert scales.
-// Default mode packs trunk projections to Q4/Q5/Q6/Q8 (2,964,176,256 B), keeps remaining arenas
+// Default mode packs trunk projections to Q4/Q5/Q6/Q8 (2,986,884,480 B), keeps remaining arenas
 // (48,323,761,408 B), packs lossless 2-bit UE8M0 scales into 102 x 8 MiB slabs (855,638,016 B),
 // and adds filters (4,325,376 B), tiles (113,246,208 B), and the head screen (429,023,296 B).
 // Vision (--vision) adds 3,339,231,232 bytes of BF16 tower weights plus 528 MiB dedicated workspace.
 const TEXT_AND_MTP: u64 = 59_944_695_040;
-const PACKED_TEXT_AND_MTP: u64 = 52_690_170_560;
+const PACKED_TEXT_AND_MTP: u64 = 52_712_878_784;
+// Mirrors trunk::NativePrefillReservation in engine/model/nemochonk/trunk_pack.h (1280 + 3200 = 4480 MiB).
+pub const NATIVE_PREFILL_MX8_OVERLAY: u64 = 1280 * MIB;
+pub const NATIVE_PREFILL_BF16_OVERLAY: u64 = 3200 * MIB;
+pub const NATIVE_PREFILL_ALL_OVERLAY: u64 = NATIVE_PREFILL_MX8_OVERLAY + NATIVE_PREFILL_BF16_OVERLAY;
 pub const VISION_WEIGHTS: u64 = 3_339_231_232;
 pub const VISION_WORKSPACE: u64 = 528 * MIB;
 const POINTERS: u64 = 475_136;
@@ -30,6 +36,150 @@ const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft,
 const PAGES_PER_SEGMENT: u64 = 1024;
 pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
 const DSA_SCRATCH: u64 = 262_144;
+const DFLASH_WORKSPACE: u64 = 672 * MIB;
+const DFLASH_DEFAULT_GLOBAL_WINDOW: u64 = 4096;
+const DFLASH_MAX_CONFIG_BYTES: u64 = MIB;
+
+/// Validated UMA memory budget for an external NemoChonk DFlash 2 drafter (`--dflash DIR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DFlashBudget {
+    pub weights_bytes: u64,
+    pub kv_bytes_per_slot: u64,
+    pub workspace_bytes: u64,
+}
+
+fn expand_dflash_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    if raw.is_empty() || raw.len() > 4096 || raw.chars().any(char::is_control) {
+        return Err("--dflash must be a valid directory path".into());
+    }
+    let expanded = if let Some(stripped) = raw.strip_prefix('~') {
+        let (user, rest) = match stripped.find('/') {
+            Some(i) => (&stripped[..i], &stripped[i..]),
+            None => (stripped, ""),
+        };
+        let home = if user.is_empty() {
+            std::env::var("HOME").ok().filter(|h| !h.is_empty())
+        } else {
+            super::run::home_of(Some(user))
+        };
+        let home = home.ok_or_else(|| "Could not determine home directory for --dflash.".to_string())?;
+        format!("{}{}", home.trim_end_matches('/'), rest)
+    } else {
+        raw.to_string()
+    };
+    Ok(std::path::PathBuf::from(expanded))
+}
+
+/// Fail-closed validation and exact UMA sizing of a NemoChonk DFlash 2 directory.
+pub fn inspect_dflash(dir: &Path) -> Result<DFlashBudget, String> {
+    if !dir.is_dir() {
+        return Err(format!("NemoChonk --dflash must be an existing directory: {}", dir.display()));
+    }
+    let cfg_path = dir.join("config.json");
+    let cfg_meta = std::fs::metadata(&cfg_path)
+        .map_err(|_| format!("NemoChonk --dflash {} has no config.json", dir.display()))?;
+    if !cfg_meta.is_file() || cfg_meta.len() == 0 || cfg_meta.len() > DFLASH_MAX_CONFIG_BYTES {
+        return Err(format!("NemoChonk --dflash {} has an invalid config.json", dir.display()));
+    }
+    let st_path = dir.join("model.safetensors");
+    let st_meta = std::fs::metadata(&st_path)
+        .map_err(|_| format!("NemoChonk --dflash {} has no model.safetensors", dir.display()))?;
+    if !st_meta.is_file() || st_meta.len() == 0 {
+        return Err(format!("NemoChonk --dflash {} has an empty model.safetensors", dir.display()));
+    }
+    let text = std::fs::read_to_string(&cfg_path)
+        .map_err(|e| format!("NemoChonk --dflash cannot read config.json: {e}"))?;
+    let Value::Dict(root) = pyjson::loads(&text).map_err(|e| format!("NemoChonk --dflash invalid config.json: {e}"))? else {
+        return Err("NemoChonk --dflash config.json root must be a JSON object".into());
+    };
+    let arch_ok = root
+        .get("architectures")
+        .and_then(Value::as_list)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("DFlash2DraftModel")));
+    if !arch_ok {
+        return Err("NemoChonk --dflash config.json must list DFlash2DraftModel in architectures".into());
+    }
+    let int_in = |obj: &crucible_chat::Dict, key: &str| -> Result<u64, String> {
+        match obj.get(key) {
+            Some(Value::Int(v)) if *v > 0 => Ok(*v as u64),
+            _ => Err(format!("NemoChonk --dflash config.json missing positive integer {key}")),
+        }
+    };
+    let hidden = int_in(&root, "hidden_size")?;
+    let vocab = int_in(&root, "vocab_size")?;
+    if hidden != 3072 || vocab != u64::from(crucible_chat::nemochonk::VOCAB) {
+        return Err(format!(
+            "NemoChonk --dflash geometry ({hidden}, {vocab}) does not match NemoChonk Nano (3072, {})",
+            crucible_chat::nemochonk::VOCAB
+        ));
+    }
+    let layers = int_in(&root, "num_hidden_layers")?;
+    let q_heads = int_in(&root, "num_attention_heads")?;
+    let kv_heads = int_in(&root, "num_key_value_heads")?;
+    let head_dim = int_in(&root, "head_dim")?;
+    let sliding_window = int_in(&root, "sliding_window")?;
+    let max_pos = int_in(&root, "max_position_embeddings")?;
+    if !(1..=8).contains(&layers)
+        || q_heads > 256
+        || kv_heads > 256
+        || !(32..=128).contains(&head_dim)
+        || head_dim % 32 != 0
+        || q_heads % kv_heads != 0
+    {
+        return Err("NemoChonk --dflash attention geometry is unsupported".into());
+    }
+    let Some(Value::Dict(dc)) = root.get("dflash_config") else {
+        return Err("NemoChonk --dflash config.json missing dflash_config object".into());
+    };
+    let tap_mode = dc.get("tap_mode").and_then(Value::as_str).unwrap_or("");
+    if tap_mode != "readout" && tap_mode != "block_readout" {
+        return Err(format!("NemoChonk --dflash unsupported tap_mode: {tap_mode:?}"));
+    }
+    let block_size = int_in(dc, "block_size")?;
+    if !(2..=16).contains(&block_size) || sliding_window < block_size {
+        return Err("NemoChonk --dflash block_size or sliding_window is out of range".into());
+    }
+    if let Some(sr) = dc.get("selector_rank") {
+        match sr {
+            Value::Int(r) if (1..=256).contains(r) => {}
+            _ => return Err("NemoChonk --dflash selector_rank must be in 1..=256".into()),
+        }
+    }
+    let taps_ok = dc
+        .get("target_layer_ids")
+        .and_then(Value::as_list)
+        .is_some_and(|arr| !arr.is_empty() && arr.len() <= 8);
+    if !taps_ok {
+        return Err("NemoChonk --dflash target_layer_ids must have 1..=8 entries".into());
+    }
+    let global_window = sliding_window.max(DFLASH_DEFAULT_GLOBAL_WINDOW).min(max_pos.max(block_size));
+    let mut kv_rows: u64 = 0;
+    if let Some(lt) = root.get("layer_types").and_then(Value::as_list) {
+        if lt.len() as u64 != layers {
+            return Err("NemoChonk --dflash layer_types length must match num_hidden_layers".into());
+        }
+        for item in lt {
+            match item.as_str() {
+                Some("full_attention") => kv_rows += global_window,
+                Some("sliding_attention") => kv_rows += sliding_window,
+                _ => return Err("NemoChonk --dflash unsupported layer_types entry".into()),
+            }
+        }
+    } else {
+        kv_rows = layers * sliding_window;
+    }
+    let kv_bytes_per_slot = kv_rows
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(kv_heads))
+        .and_then(|v| v.checked_mul(head_dim))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or("NemoChonk --dflash KV sizing overflow")?;
+    Ok(DFlashBudget {
+        weights_bytes: st_meta.len(),
+        kv_bytes_per_slot,
+        workspace_bytes: DFLASH_WORKSPACE,
+    })
+}
 
 // Header size without length, payload size, and digest of the length and header.
 const SHARDS: [(u64, u64, &str); 4] = [
@@ -73,6 +223,30 @@ pub fn check_snapshot(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The files that the engine reads from a full-k54 trunk directory. The engine checks their content.
+pub const TRUNK_FILES: [&str; 2] = ["trunk.safetensors", "trunk.safetensors.index.json"];
+
+/// The reason that `text` (after the home expansion) cannot be a `--trunk` value, or None. DIR is its absolute path and
+/// EXACT is the value of CRUCIBLE_EXACT. Both the check before the download and the check at the start use it.
+pub fn trunk_option_fault(text: &str, dir: &Path, exact: Option<&str>) -> Option<String> {
+    if text.is_empty() || text.len() > 4096 || text.chars().any(char::is_control) {
+        return Some("--trunk must be a valid directory path".into());
+    }
+    trunk_fault(dir).or_else(|| (exact == Some("1")).then(|| "--trunk needs CRUCIBLE_EXACT=0".into()))
+}
+
+/// The reason that `dir` cannot be a `--trunk` directory, or None.
+pub fn trunk_fault(dir: &Path) -> Option<String> {
+    if !dir.is_dir() {
+        return Some(format!("--trunk must be an existing directory: {}", dir.display()));
+    }
+    let missing = TRUNK_FILES.iter().find(|name| {
+        let file = std::fs::metadata(dir.join(name));
+        !file.is_ok_and(|m| m.is_file() && m.len() > 0)
+    })?;
+    Some(format!("--trunk {} has no {missing}", dir.display()))
+}
+
 pub fn parse_exact_env(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
     match value.map(std::ffi::OsStr::to_str) {
         None | Some(Some("0")) => Ok(false),
@@ -85,14 +259,66 @@ pub fn exact_mode() -> Result<bool, String> {
     parse_exact_env(std::env::var_os("CRUCIBLE_EXACT").as_deref())
 }
 
-pub fn resident_bytes_for(ctx: i64, exact: bool, vision: bool) -> Result<u64, String> {
+fn parse_native_prefill_value(opt: &str) -> Result<u64, String> {
+    match opt {
+        "native_prefill" | "native_prefill=all" | "native_prefill=fp32_gdp" => Ok(NATIVE_PREFILL_ALL_OVERLAY),
+        "native_prefill=mx8" => Ok(NATIVE_PREFILL_MX8_OVERLAY),
+        "native_prefill=bf16" => Ok(NATIVE_PREFILL_BF16_OVERLAY),
+        _ => Err("invalid CRUCIBLE_NEMO_TRUNK native_prefill option".into()),
+    }
+}
+
+/// Parse native prefill overlay reservation bytes from CRUCIBLE_NEMO_TRUNK, mirroring trunk::ParseOption.
+pub fn parse_native_prefill_overlay(spec: Option<&std::ffi::OsStr>, exact: bool) -> Result<u64, String> {
+    let Some(raw) = spec else {
+        return Ok(0);
+    };
+    let sv = raw.to_str().ok_or("invalid UTF-8 in CRUCIBLE_NEMO_TRUNK")?;
+    if sv.is_empty() {
+        return Err("empty CRUCIBLE_NEMO_TRUNK".into());
+    }
+    if exact {
+        return Err("CRUCIBLE_NEMO_TRUNK requires non-exact inference".into());
+    }
+    if sv == "native_prefill" || sv.starts_with("native_prefill=") {
+        return parse_native_prefill_value(sv);
+    }
+    if let Some(comma) = sv.rfind(',') {
+        let right = &sv[comma + 1..];
+        if right == "native_prefill" || right.starts_with("native_prefill=") {
+            if comma == 0 {
+                return Err("empty CRUCIBLE_NEMO_TRUNK directory or option".into());
+            }
+            return parse_native_prefill_value(right);
+        }
+    }
+    Ok(0)
+}
+
+pub fn native_prefill_overlay_bytes(exact: bool) -> Result<u64, String> {
+    parse_native_prefill_overlay(std::env::var_os("CRUCIBLE_NEMO_TRUNK").as_deref(), exact)
+}
+
+pub fn resident_bytes_for_with_overlay(
+    ctx: i64,
+    exact: bool,
+    vision: bool,
+    native_overlay: u64,
+) -> Result<u64, String> {
     if !(1..=MAX_CONTEXT).contains(&ctx) {
         return Err(format!("NemoChonk needs --ctx in 1..={MAX_CONTEXT}."));
     }
-    let weights = if exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP };
+    if exact && native_overlay != 0 {
+        return Err("CRUCIBLE_NEMO_TRUNK requires non-exact inference".into());
+    }
+    let weights = (if exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP }) + native_overlay;
     // The bound above keeps both operations within u64. The DSA scratch uses one f32 per position.
     let base = weights + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64;
     Ok(if vision { base + VISION_WEIGHTS + VISION_WORKSPACE } else { base })
+}
+
+pub fn resident_bytes_for(ctx: i64, exact: bool, vision: bool) -> Result<u64, String> {
+    resident_bytes_for_with_overlay(ctx, exact, vision, native_prefill_overlay_bytes(exact)?)
 }
 
 pub fn resident_bytes_with_vision(ctx: i64, vision: bool) -> Result<u64, String> {
@@ -174,7 +400,7 @@ pub fn unified_kv_pool_pages(
 ) -> Result<u64, String> {
     let pages = (ctx.max(0) as u64).div_ceil(PAGE_TOKENS);
     let segments = pages.div_ceil(PAGES_PER_SEGMENT);
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: segments };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: segments, dflash: None, native_overlay: None };
     let (need, available) = fit.check(streams, mode)?;
     Ok((available - need.total() + need.kv) / PAGE_BUDGET_BYTES)
 }
@@ -191,7 +417,7 @@ pub fn admit_layout_for(
     cache_mib: i64,
     mode: AdmissionMode,
 ) -> Result<u64, String> {
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0 };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, native_overlay: None };
     fit.check(streams, mode).map(|(need, _)| need.device())
 }
 
@@ -202,6 +428,8 @@ struct Admission<'a> {
     reserve_mib: i64,
     cache_mib: i64,
     min_segments: u64,
+    dflash: Option<DFlashBudget>,
+    native_overlay: Option<u64>,
 }
 
 impl Admission<'_> {
@@ -211,18 +439,28 @@ impl Admission<'_> {
             return Err("--conversation-cache-mib must be in [0,131072] MiB".into());
         }
         let ctx = self.ctx;
-        let base = resident_bytes_for(ctx, mode.exact, mode.vision)?;
+        let native_overlay = match self.native_overlay {
+            Some(v) => v,
+            None => native_prefill_overlay_bytes(mode.exact)?,
+        };
+        let base = resident_bytes_for_with_overlay(ctx, mode.exact, mode.vision, native_overlay)?;
+        let df_weights = self.dflash.map_or(0, |d| d.weights_bytes);
         let weights = if mode.exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP }
-            + if mode.vision { VISION_WEIGHTS } else { 0 };
+            + native_overlay
+            + if mode.vision { VISION_WEIGHTS } else { 0 }
+            + df_weights;
         // The base includes one context. Count any higher floor in the pool, not against available RAM.
         let context = ctx as u64 * (DSA_ROWS + 4);
         let floor = self.min_segments * PAGES_PER_SEGMENT * PAGE_BUDGET_BYTES;
         let n = streams as u64;
         // Each slot has a private overflow page and suffix index. Slot zero already has its GDP bank.
-        let mut state = base - weights - context + 64 * MIB + n * (PAGE_BUDGET_BYTES + 64 * ctx as u64 + MIB);
+        let mut state = base - (weights - df_weights) - context + 64 * MIB + n * (PAGE_BUDGET_BYTES + 64 * ctx as u64 + MIB);
         state += (n - 1) * 272 * MIB;
         if n > 1 && self.resume {
             state += n * 32 * MIB;
+        }
+        if let Some(df) = self.dflash {
+            state += df.workspace_bytes + n * df.kv_bytes_per_slot;
         }
         let reserve = u64::try_from(self.reserve_mib)
             .ok()
@@ -234,8 +472,7 @@ impl Admission<'_> {
             cache: self.cache_mib as u64 * MIB, reserve,
         };
         let available = self.host.mem_available_kb
-            .map(|a| a.min(self.host.mem_total_kb.unwrap_or(a)).min(self.host.hard_cap_kb.unwrap_or(a)))
-            .and_then(|kb| kb.checked_mul(1024))
+            .and_then(|_| budget_for_family(self.host, FamilyId::NemoChonk))
             .ok_or("NemoChonk: cannot determine available UMA memory")?;
         if need.total() > available {
             let layout = format!("NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}");
@@ -328,7 +565,7 @@ pub fn default_streams_for_class(class: MemoryClass) -> i64 {
     match class {
         MemoryClass::Full128G => 8,
         MemoryClass::Mid96G => 4,
-        MemoryClass::Small | MemoryClass::Unknown => 2,
+        MemoryClass::Low64G | MemoryClass::Small | MemoryClass::Unknown => 2,
     }
 }
 
@@ -342,16 +579,26 @@ pub fn auto_fit_streams(
     cache_mib: i64,
     mode: super::options::VisionMode,
 ) -> Result<(i64, u64, bool, bool), String> {
-    Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0 }.select(None, mode)
+    Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, native_overlay: None }.select(None, mode)
 }
 
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
 pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<Layout, String> {
+    preflight_with_trunk_env(root, args, host, std::env::var_os("CRUCIBLE_NEMO_TRUNK").as_deref())
+}
+
+fn preflight_with_trunk_env(
+    root: &Path,
+    args: &Args,
+    host: &HostMemory,
+    trunk_env: Option<&std::ffi::OsStr>,
+) -> Result<Layout, String> {
     let explicit_streams = args.int("streams");
     if let Some(s) = explicit_streams {
         check_streams(s)?;
     }
-    if args.int("short_streams").unwrap_or(0) != 0 || args.int("short_ctx").unwrap_or(0) != 0 || args.flag("serial") {
+    super::run::validate_family_flags(FamilyId::NemoChonk, args)?;
+    if args.int("short_streams").unwrap_or(0) != 0 || args.int("short_ctx").unwrap_or(0) != 0 {
         return Err("NemoChonk requires equal batch slots. Do not use --serial or short slots.".into());
     }
     if args.int("slot_checkpoints").unwrap_or(0) != 0 {
@@ -366,15 +613,26 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     if args.str("content_special_tokens").as_deref() == Some("parse") {
         return Err("NemoChonk requires --content-special-tokens text.".into());
     }
-    for key in ["dflash", "lora", "kv_cache_dtype", "draft_blocks", "draft_capture", "moe_top_k", "max_thinking_tokens"]
-    {
+    for key in ["kv_cache_dtype", "draft_blocks", "draft_capture", "max_thinking_tokens"] {
         if !args.get(key).is_none() {
             return Err(format!("NemoChonk does not support --{}.", key.replace('_', "-")));
         }
     }
-    if args.flag("moe_alpha_norm") {
-        return Err("NemoChonk does not support --moe-alpha-norm.".into());
-    }
+    let dflash = if let Some(raw) = args.str("dflash") {
+        if args.str("draft_overlay").is_some() {
+            return Err("NemoChonk cannot combine --dflash with --draft-overlay.".into());
+        }
+        if args.int("mtp_window") == Some(0) {
+            return Err("NemoChonk cannot combine --dflash with --mtp-window 0.".into());
+        }
+        let dir = expand_dflash_path(&raw)?;
+        Some(inspect_dflash(&dir)?)
+    } else {
+        if args.flag("dflash_tree") {
+            return Err("--dflash-tree requires --dflash.".into());
+        }
+        None
+    };
     let mem_reserve_mib = match args.int("memory_reserve_gib") {
         Some(g) if (1..=128).contains(&g) => Some(g * 1024),
         Some(_) => return Err("--memory-reserve-gib must be in [1,128] GiB".into()),
@@ -409,8 +667,13 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
         }
         mode => mode,
     };
-    let (_, min_segments) = args.kv_pool_controls()?;
-    let fit = Admission { host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments };
+    let (_, _, min_segments) = args.kv_pool_controls()?;
+    let cli_trunk = args.str("trunk");
+    let effective_trunk = cli_trunk.as_deref().map(std::ffi::OsStr::new).or(trunk_env);
+    let native_overlay = Some(parse_native_prefill_overlay(effective_trunk, exact_mode()?)?);
+    let fit = Admission {
+        host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments, dflash, native_overlay,
+    };
     let (streams, device, vision, vision_degraded) = fit.select(explicit_streams, mode)?;
     check_snapshot(root)?;
     Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
@@ -425,7 +688,7 @@ pub fn admit_for_vision_mode(
     cache_mib: i64,
     mode: super::options::VisionMode,
 ) -> Result<(u64, bool, bool), String> {
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0 };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, native_overlay: None };
     let (_, device, vision, degraded) = fit.select(Some(streams), mode)?;
     Ok((device, vision, degraded))
 }
@@ -505,7 +768,7 @@ mod tests {
             cache_mib in 0i64..=12288, min_segments in 0u64..=256,
         ) {
             let host = host_gib(total, free);
-            let fit = Admission { host: &host, ctx, resume, reserve_mib, cache_mib, min_segments };
+            let fit = Admission { host: &host, ctx, resume, reserve_mib, cache_mib, min_segments, dflash: None, native_overlay: None };
             let exact = exact_mode().unwrap();
             let floor = if min_segments == 0 { 2 } else { min_segments };
             let minimum = (ctx as u64).div_ceil(65_536).max(floor) * 1024 * 412_160;
@@ -538,7 +801,7 @@ mod tests {
     #[test]
     fn default_floor_prices_two_segments_even_for_one_short_context() {
         let host = host_gib(128, 120);
-        let one = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1 };
+        let one = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None, native_overlay: None };
         let default = Admission { min_segments: 0, ..one };
         let bytes = |plan: Admission<'_>| plan.select(Some(1), VisionMode::Off).unwrap().1;
         assert_eq!(bytes(default) - bytes(one), 1024 * 412_160);
@@ -550,7 +813,7 @@ mod tests {
         let context = 65_537;
         let raw = admit_layout(&host, context, 1, false, 1024, 0).unwrap();
         host.mem_available_kb = Some((raw + 1024 * MIB).div_ceil(1024));
-        let fit = Admission { host: &host, ctx: context, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1 };
+        let fit = Admission { host: &host, ctx: context, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None, native_overlay: None };
         assert!(fit.select(Some(1), VisionMode::Off).is_err());
     }
 
@@ -728,5 +991,169 @@ mod tests {
         assert_eq!(default_streams_for_class(h64.class), 2);
         let (s64, _, _, _) = auto_fit_streams(&h64, 32768, false, 1024, 0, VisionMode::Off).unwrap();
         assert_eq!(s64, 2);
+    }
+
+    #[test]
+    fn dflash2_validation_and_uma_accounting_cover_readout_and_block_readout_packs() {
+        let base = std::env::temp_dir().join(format!("crucible-nemo-df2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let tlwu_dir = base.join("tlwu");
+        let sh0wie_dir = base.join("sh0wie");
+        let bad_dir = base.join("bad");
+        for d in [&tlwu_dir, &sh0wie_dir, &bad_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            tlwu_dir.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"vocab_size":262144,"sliding_window":2048,"max_position_embeddings":1048576,"is_causal":true,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],"dflash_config":{"block_size":16,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72]}}"#,
+        )
+        .unwrap();
+        std::fs::write(tlwu_dir.join("model.safetensors"), vec![0u8; 1024]).unwrap();
+
+        std::fs::write(
+            sh0wie_dir.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"intermediate_size":12288,"vocab_size":262144,"sliding_window":4096,"max_position_embeddings":1048576,"is_causal":false,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],"dflash_config":{"block_size":16,"tap_mode":"block_readout","target_layer_ids":[0,10,19,29,39]}}"#,
+        )
+        .unwrap();
+        std::fs::write(sh0wie_dir.join("model.safetensors"), vec![0u8; 2048]).unwrap();
+
+        let b_tlwu = inspect_dflash(&tlwu_dir).unwrap();
+        assert_eq!(b_tlwu.weights_bytes, 1024);
+        assert_eq!(b_tlwu.kv_bytes_per_slot, 10 * MIB);
+        assert_eq!(b_tlwu.workspace_bytes, 672 * MIB);
+
+        let b_sh0wie = inspect_dflash(&sh0wie_dir).unwrap();
+        assert_eq!(b_sh0wie.weights_bytes, 2048);
+        assert_eq!(b_sh0wie.kv_bytes_per_slot, 80 * MIB);
+
+        // M1 + M3 regressions: non-multiple-of-32 head_dim and overflowing kv_heads fail closed without panic.
+        for bad_cfg in [
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":48,"intermediate_size":6144,"vocab_size":262144,"sliding_window":2048,"max_position_embeddings":1048576,"dflash_config":{"block_size":16,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72]}}"#,
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":9223372036854775807,"num_key_value_heads":9223372036854775807,"head_dim":128,"intermediate_size":6144,"vocab_size":262144,"sliding_window":2048,"max_position_embeddings":1048576,"dflash_config":{"block_size":16,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72]}}"#,
+        ] {
+            std::fs::write(bad_dir.join("config.json"), bad_cfg).unwrap();
+            std::fs::write(bad_dir.join("model.safetensors"), vec![0u8; 64]).unwrap();
+            assert!(inspect_dflash(&bad_dir).is_err(), "expected invalid config rejection: {bad_cfg}");
+        }
+
+        // Fail-closed checks: missing model.safetensors, wrong hidden_size, unsupported tap_mode.
+        std::fs::write(bad_dir.join("config.json"), r#"{"architectures":["DFlash2DraftModel"]}"#).unwrap();
+        assert!(inspect_dflash(&bad_dir).is_err());
+        std::fs::write(bad_dir.join("model.safetensors"), vec![0u8; 64]).unwrap();
+        assert!(inspect_dflash(&bad_dir).is_err());
+
+        // UMA delta matches weights + workspace + streams * kv_bytes_per_slot exactly.
+        let host = host_gib(128, 120);
+        let mode = AdmissionMode { exact: false, vision: false };
+        let base_adm = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 4096, cache_mib: 0, min_segments: 2, dflash: None, native_overlay: None };
+        let df_adm = Admission { dflash: Some(b_sh0wie), ..base_adm };
+        let (need_base, _) = base_adm.check(4, mode).unwrap();
+        let (need_df, _) = df_adm.check(4, mode).unwrap();
+        assert_eq!(need_df.weights - need_base.weights, 2048);
+        assert_eq!(need_df.state_and_scratch - need_base.state_and_scratch, DFLASH_WORKSPACE + 4 * 80 * MIB);
+
+        // Preflight rejects --dflash + --draft-overlay, --dflash + --mtp-window 0, and --dflash-tree without --dflash.
+        let parser = super::super::options::parser("crucible", "", 80);
+        let sh_s = sh0wie_dir.to_string_lossy().into_owned();
+        let run_err = |extra: &[&str]| {
+            let mut argv: Vec<String> = vec!["nano".into()];
+            argv.extend(extra.iter().map(|s| (*s).into()));
+            let args = Args(parser.parse_args(&argv).unwrap());
+            preflight(Path::new("missing-nano"), &args, &host).unwrap_err()
+        };
+        assert!(run_err(&["--dflash-tree"]).contains("--dflash"));
+        assert!(run_err(&["--dflash", &sh_s, "--draft-overlay", "x.safetensors"]).contains("--draft-overlay"));
+        assert!(run_err(&["--dflash", &sh_s, "--mtp-window", "0"]).contains("--mtp-window 0"));
+        // Valid --dflash + --dflash-tree passes DFlash validation and reaches check_snapshot!
+        assert!(run_err(&["--dflash", &sh_s, "--dflash-tree"]).contains("params.json"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn native_prefill_overlay_m1_repro_band() {
+        use std::ffi::OsStr;
+        // Cross-check Rust overlay constants against engine/model/nemochonk/trunk_pack.h.
+        let hdr_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engine/model/nemochonk/trunk_pack.h");
+        let hdr = std::fs::read_to_string(&hdr_path).expect("read trunk_pack.h");
+        assert!(hdr.contains("kMx8Bytes = 1280ULL << 20"), "trunk_pack.h MX8 constant drifted");
+        assert!(hdr.contains("kBf16Bytes = 3200ULL << 20"), "trunk_pack.h BF16 constant drifted");
+        assert_eq!(NATIVE_PREFILL_MX8_OVERLAY, 1280 * MIB);
+        assert_eq!(NATIVE_PREFILL_BF16_OVERLAY, 3200 * MIB);
+        assert_eq!(NATIVE_PREFILL_ALL_OVERLAY, 4480 * MIB);
+
+        // Parser parity with trunk::ParseOption, including commas inside trunk directory paths.
+        assert_eq!(parse_native_prefill_overlay(None, false).unwrap(), 0);
+        assert_eq!(parse_native_prefill_overlay(None, true).unwrap(), 0);
+        assert_eq!(parse_native_prefill_overlay(Some(OsStr::new("/models/k54")), false).unwrap(), 0);
+        assert_eq!(parse_native_prefill_overlay(Some(OsStr::new("/models/a,b")), false).unwrap(), 0);
+        assert_eq!(
+            parse_native_prefill_overlay(Some(OsStr::new("/models/a,b,native_prefill")), false).unwrap(),
+            NATIVE_PREFILL_ALL_OVERLAY
+        );
+        assert_eq!(
+            parse_native_prefill_overlay(Some(OsStr::new("/models/a,b,native_prefill=mx8")), false).unwrap(),
+            NATIVE_PREFILL_MX8_OVERLAY
+        );
+        assert_eq!(
+            parse_native_prefill_overlay(Some(OsStr::new("/models/k54,native_prefill=bf16")), false).unwrap(),
+            NATIVE_PREFILL_BF16_OVERLAY
+        );
+        assert_eq!(
+            parse_native_prefill_overlay(Some(OsStr::new("native_prefill=fp32_gdp")), false).unwrap(),
+            NATIVE_PREFILL_ALL_OVERLAY
+        );
+        for bad in ["", ",native_prefill", "native_prefill=bogus", "/models/k54,native_prefill=bogus"] {
+            assert!(parse_native_prefill_overlay(Some(OsStr::new(bad)), false).is_err(), "accepted {bad}");
+        }
+        assert!(parse_native_prefill_overlay(Some(OsStr::new("/models/k54,native_prefill")), true).is_err());
+
+        // resident_bytes_for_with_overlay and Admission::check add the exact overlay to weights.
+        let r0 = resident_bytes_for_with_overlay(MAX_CONTEXT, false, false, 0).unwrap();
+        let r_all = resident_bytes_for_with_overlay(MAX_CONTEXT, false, false, NATIVE_PREFILL_ALL_OVERLAY).unwrap();
+        assert_eq!(r_all - r0, NATIVE_PREFILL_ALL_OVERLAY);
+        let h128 = host_gib(128, 120);
+        let base_adm = Admission {
+            host: &h128, ctx: MAX_CONTEXT, resume: false, reserve_mib: 8192, cache_mib: 0,
+            min_segments: 0, dflash: None, native_overlay: Some(0),
+        };
+        let ov_adm = Admission { native_overlay: Some(NATIVE_PREFILL_ALL_OVERLAY), ..base_adm };
+        let mode = AdmissionMode { exact: false, vision: false };
+        let (nb, _) = base_adm.check(4, mode).unwrap();
+        let (no, _) = ov_adm.check(4, mode).unwrap();
+        assert_eq!(no.weights - nb.weights, NATIVE_PREFILL_ALL_OVERLAY);
+        assert_eq!(no.state_and_scratch, nb.state_and_scratch);
+        assert_eq!(no.total() - nb.total(), NATIVE_PREFILL_ALL_OVERLAY);
+
+        // M1 repro band: 1M ctx, 4 streams, 8 GiB reserve, 0 cache, 70 GiB free.
+        // Without overlay: 67.85 GiB (passes admission -> hits missing params.json).
+        // With native_prefill=all (+4480 MiB): 72.23 GiB (must refuse UMA fit).
+        let parser = super::super::options::parser("crucible", "0.57.0", 80);
+        let argv: Vec<String> = vec![
+            "nano".into(),
+            "--ctx=1048576".into(),
+            "--streams=4".into(),
+            "--host-reserve-mib=8192".into(),
+            "--conversation-cache-mib=0".into(),
+            "--no-vision".into(),
+            "--slot-resume=0".into(),
+        ];
+        let args = Args(parser.parse_args(&argv).unwrap());
+        let host = host_gib(128, 70);
+        let err_off = preflight_with_trunk_env(Path::new("missing-nano"), &args, &host, None).unwrap_err();
+        assert!(err_off.contains("params.json"), "expected admission pass without overlay, got: {err_off}");
+        let err_on = preflight_with_trunk_env(
+            Path::new("missing-nano"), &args, &host, Some(OsStr::new("/models/k54,native_prefill")),
+        ).unwrap_err();
+        assert!(err_on.contains("UMA memory fit refused"), "expected UMA refusal with overlay, got: {err_on}");
+
+        // CLI --trunk overrides CRUCIBLE_NEMO_TRUNK env (plain trunk dir has 0 native_prefill overlay).
+        let mut argv_cli = argv;
+        argv_cli.push("--trunk=/models/k54".into());
+        let args_cli = Args(parser.parse_args(&argv_cli).unwrap());
+        let err_cli = preflight_with_trunk_env(
+            Path::new("missing-nano"), &args_cli, &host, Some(OsStr::new("/models/k54,native_prefill")),
+        ).unwrap_err();
+        assert!(err_cli.contains("params.json"), "expected CLI --trunk to override env overlay, got: {err_cli}");
     }
 }

@@ -20,11 +20,12 @@ namespace crucible::inkling2 {
 // Kernel 6: InklingPostAttnConvResidualKernel (Post-Attn ShortConv + Boundary Residual)
 // ---------------------------------------------------------------------------
 // Grid: ((D + 255) / 256, R), Block: 256.
+template<class Rows = SerialRows>
 __global__ void __launch_bounds__(256) InklingPostAttnConvResidualKernel(
     const float* __restrict__ o_lin, const float* __restrict__ post_attn_conv,
     float* __restrict__ conv_attn_ring, const float* __restrict__ block_residual,
     int n_tokens, int hidden, int sconv_k, bool is_boundary,
-    float* __restrict__ residual_out, float* __restrict__ stage_conv_attn = nullptr) {
+    float* __restrict__ residual_out, float* __restrict__ stage_conv_attn = nullptr, Rows rows = {}) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= hidden || t >= n_tokens) return;
@@ -36,9 +37,10 @@ __global__ void __launch_bounds__(256) InklingPostAttnConvResidualKernel(
   if (stage_conv_attn && hist_len > 0) stage_conv_attn[size_t(t) * size_t(hidden) + size_t(c)] = x0;
   float acc = x0 * wc[sconv_k - 1];
   for (int lag = 1; lag < sconv_k; ++lag) {
-    const float xl = (t >= lag)
-                         ? o_lin[size_t(t - lag) * size_t(hidden) + size_t(c)]
-                         : conv_attn_ring[size_t(hist_len - (lag - t)) * size_t(hidden) + size_t(c)];
+    const int src = rows.History(t, lag);
+    const float xl = (src >= 0)
+                         ? o_lin[size_t(src) * size_t(hidden) + size_t(c)]
+                         : conv_attn_ring[size_t(hist_len + src) * size_t(hidden) + size_t(c)];
     acc += xl * wc[sconv_k - 1 - lag];
   }
   const float y = (acc + x0) * inv_norm;
@@ -338,11 +340,12 @@ __global__ void __launch_bounds__(256) InklingMoeWeightedSumKernel(
   mlp_accum[size_t(t) * size_t(hidden) + size_t(c)] = DevMaybeBf16(acc, bf16_act);
 }
 
+template<class Rows = SerialRows, bool AddResidual = true>
 __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
     const float* __restrict__ mlp_accum, const float* __restrict__ post_mlp_conv,
     float* __restrict__ conv_mlp_ring, const float* __restrict__ residual,
     int n_tokens, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out,
-    float* __restrict__ tap, int num_taps, float* __restrict__ stage_conv_mlp = nullptr) {
+    float* __restrict__ tap, int num_taps, float* __restrict__ stage_conv_mlp = nullptr, Rows rows = {}) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= hidden || t >= n_tokens) return;
@@ -353,16 +356,21 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
   if (stage_conv_mlp && hist_len > 0) stage_conv_mlp[size_t(t) * size_t(hidden) + size_t(c)] = x0;
   float acc = x0 * wc[sconv_k - 1];
   for (int lag = 1; lag < sconv_k; ++lag) {
-    const float xl = (t >= lag)
-                         ? mlp_accum[size_t(t - lag) * size_t(hidden) + size_t(c)]
-                         : conv_mlp_ring[size_t(hist_len - (lag - t)) * size_t(hidden) + size_t(c)];
+    const int src = rows.History(t, lag);
+    const float xl = (src >= 0)
+                         ? mlp_accum[size_t(src) * size_t(hidden) + size_t(c)]
+                         : conv_mlp_ring[size_t(hist_len + src) * size_t(hidden) + size_t(c)];
     acc += xl * wc[sconv_k - 1 - lag];
   }
   const float y = (acc + x0) * inv_norm;
   const size_t idx = size_t(t) * size_t(hidden) + size_t(c);
-  const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
-  h_out[idx] = value;
-  if (tap) tap[size_t(t) * num_taps * hidden + c] = value;
+  if constexpr (AddResidual) {
+    const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
+    h_out[idx] = value;
+    if (tap) tap[size_t(t) * num_taps * hidden + c] = value;
+  } else {
+    h_out[idx] = y;
+  }
 
   if (n_tokens == 1 && hist_len > 0) {
     for (int i = 0; i + 1 < hist_len; ++i) {
@@ -373,6 +381,7 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
   }
 }
 
+template<bool AddResidual = true>
 __global__ void __launch_bounds__(256) InklingPostMlpConvResidualVerifySlotsKernel(
     const float* __restrict__ mlp_accum_base, const float* __restrict__ post_mlp_conv,
     SlotBatchPtrs8 conv_mlp_rings, SlotBatchPtrs8 stage_conv_mlp,
@@ -402,13 +411,18 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualVerifySlotsKern
   }
   const float y = (acc + x0) * inv_norm;
   const size_t idx = size_t(row) * size_t(hidden) + size_t(c);
-  const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
-  h_out[idx] = value;
-  if (tap) tap[size_t(row) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
+  if constexpr (AddResidual) {
+    const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
+    h_out[idx] = value;
+    if (tap) tap[size_t(row) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
+  } else {
+    h_out[idx] = y;
+  }
 }
 
 // Multi-slot unfused post-MLP ShortConv + residual + optional DFlash tap capture (used only on ablated MLP layers
-// so abl_mlp can edit ws.o_lin in place between InklingMoeWeightedSumKernel and the post-MLP conv).
+// so abl_mlp / abl_post_mlp can edit pre- or post-conv outputs cleanly).
+template<bool AddResidual = true>
 __global__ void __launch_bounds__(256) InklingPostMlpConvResidualSlotsKernel(
     const float* __restrict__ mlp_accum, const float* __restrict__ post_mlp_conv,
     SlotBatchPtrs8 conv_mlp_rings, const float* __restrict__ residual,
@@ -429,9 +443,13 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualSlotsKernel(
     acc += xl * wc[sconv_k - 1 - lag];
   }
   const float y = (acc + x0) * inv_norm;
-  const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
-  h_out[idx] = value;
-  if (tap) tap[size_t(b) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
+  if constexpr (AddResidual) {
+    const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
+    h_out[idx] = value;
+    if (tap) tap[size_t(b) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
+  } else {
+    h_out[idx] = y;
+  }
   if (hist_len > 0) {
     for (int i = 0; i + 1 < hist_len; ++i) {
       conv_mlp_ring[size_t(i) * size_t(hidden) + size_t(c)] =

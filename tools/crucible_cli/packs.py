@@ -1,7 +1,8 @@
 """The supported model packs (the same revisions as the README)."""
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from . import snapshots
 
 REPO = "turboderp/Qwen3.8-Flash-Next-exl3"
 DEFAULT = "4.05"
@@ -45,6 +46,9 @@ class CatalogModel:
     license: str
     modifiers: tuple = ()
     default_pick: bool = False
+    paged_kv: bool = False
+    nvme_engram: bool = False
+    native_ctx: int = 1_048_576
 
     @property
     def repo_display(self):
@@ -53,35 +57,73 @@ class CatalogModel:
 
 CATALOG = (
     CatalogModel("qwen4", "qwen4", "Qwen4-35B-A3B", "heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq", "main",
-                 "4.08 HQ", 96, "96 to 128 GB", 31, "Apache-2.0", ("-prime", "MTP-7", "vision"), True),
+                 "4.08 HQ", 64, "64 to 128 GB", 31, "Apache-2.0", ("-prime", "MTP-7", "vision"), True, paged_kv=True),
     CatalogModel("qwen4-4.5", "qwen4", "Qwen4-35B-A3B", "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw", "main",
-                 "4.5", 96, "96 to 128 GB", 39, "Apache-2.0", ("-prime", "MTP-7", "vision"), False),
+                 "4.5", 64, "64 to 128 GB", 39, "Apache-2.0", ("-prime", "MTP-7", "vision"), False, paged_kv=True),
     CatalogModel("qwen4-5.05", "qwen4", "Qwen4-35B-A3B", "ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw", "main",
-                 "5.05", 96, "96 to 128 GB", 46, "Apache-2.0", ("-prime", "MTP-7", "vision"), False),
+                 "5.05", 64, "64 to 128 GB", 46, "Apache-2.0", ("-prime", "MTP-7", "vision"), False, paged_kv=True),
     CatalogModel("flash-next", "flashnext", "Qwen3.8-Flash-Next", "turboderp/Qwen3.8-Flash-Next-exl3", "4.05bpw_h6_ng6",
-                 "4.05", 128, "128 GB", 110, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), True),
+                 "4.05", 128, "128 GB", 110, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), True,
+                 paged_kv=True, native_ctx=262_144),
     CatalogModel("flash-next-96g", "flashnext", "Qwen3.8-Flash-Next", "turboderp/Qwen3.8-Flash-Next-exl3", "3.05bpw_h5_ng5",
-                 "3.05", 96, "96 to 128 GB", 90, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), False),
+                 "3.05", 96, "96 to 128 GB", 90, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), False,
+                 paged_kv=True, native_ctx=262_144),
     CatalogModel("flash-next-4.18", "flashnext", "Qwen3.8-Flash-Next", "turboderp/Qwen3.8-Flash-Next-exl3", "4.18bpw_h6_ng8",
-                 "4.18", 128, "128 GB", 125, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), False),
+                 "4.18", 128, "128 GB", 125, "Qwen Community License 1.0", ("-prime", "MTP-7", "vision"), False,
+                 paged_kv=True, native_ctx=262_144),
     CatalogModel("nemochonk", "nemochonk", "NemoChonk-Nano-95B-A7B-Preview", "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                  "9cd610c3f4de49ebdaed5ca745acee74757713d6", "4.41 (MXFP4+Q4/5/6)", 96, "96 to 128 GB", 64,
-                 "Mistral 5 Ecosystem Open-Weight License", ("-prime", "MTP-3", "vision"), True),
+                 "Mistral 5 Ecosystem Open-Weight License", ("-prime", "MTP-3", "vision"), True, paged_kv=True),
     CatalogModel("inkling2", "inkling2", "Inkling-2-Mini", "r0b0tlab/Inkling-2-Mini-EXL3-4.09bpw-SAGE-REXL3", "main",
-                 "4.09 SAGE", 96, "96 to 128 GB", 16, "Apache-2.0", ("DFlash2",), True),
+                 "4.09 SAGE", 64, "64 to 128 GB", 16, "Apache-2.0", ("DFlash2",), True, paged_kv=False),
     CatalogModel("inkling2-5.10", "inkling2", "Inkling-2-Mini", "turboderp/Inkling-2-Mini-exl3", "sc_5.10bpw",
-                 "5.10", 96, "96 to 128 GB", 20, "Apache-2.0", ("DFlash2",), False),
+                 "5.10", 64, "64 to 128 GB", 20, "Apache-2.0", ("DFlash2",), False, paged_kv=False),
+    CatalogModel("muse-glimmer", "muse_glimmer", "Muse-Glimmer-1.5-30B", "Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw",
+                 "main", "4.0 SC", 64, "64 to 128 GB", 18, "Apache-2.0", ("DFlash2",), True, paged_kv=False),
     CatalogModel("glm5", "glm5next", "GLM-5.3-Flash", "turboderp/GLM-5.3-Flash-exl3", "sc_2.60bpw",
-                 "2.60", 128, "128 GB", 109, "MIT", ("MTP-3", "vision"), True),
+                 "2.60", 128, "128 GB", 109, "MIT", ("MTP-3", "vision"), True, paged_kv=True),
     CatalogModel("glm5-91g", "glm5next", "GLM-5.3-Flash", "tekosML/GLM-5.3-Flash-EXL3-91GB", "main",
-                 "91 GB", 128, "128 GB", 98, "MIT", ("MTP-3", "vision"), False),
+                 "91 GB", 128, "128 GB", 98, "MIT", ("MTP-3", "vision"), False, paged_kv=True),
     CatalogModel("deepseek", "deepseekv41", "DeepSeek-V4.1-Flash", "tekosML/DeepSeek-V4.1-Flash-1214-EXL3-1.60bpw", "main",
-                 "1.60", 128, "128 GB + 189 GiB NVMe", 328, "MIT", ("DSpark", "vision", "NVMe Engram"), True),
+                 "1.60", 128, "128 GB + 189 GiB NVMe", 328, "MIT", ("DSpark", "vision", "NVMe Engram"), True,
+                 paged_kv=True, nvme_engram=True),
     CatalogModel("deepseek-1017", "deepseekv41", "DeepSeek-V4.1-Flash", "turboderp/DeepSeek-V4.1-Flash-1017-exl3", "1.68bpw",
-                 "1.68", 128, "128 GB + 189 GiB NVMe", 333, "MIT", ("DSpark", "vision", "NVMe Engram"), False),
+                 "1.68", 128, "128 GB + 189 GiB NVMe", 333, "MIT", ("DSpark", "vision", "NVMe Engram"), False,
+                 paged_kv=True, nvme_engram=True),
 )
 
 CATALOG_BY_ALIAS = {m.alias: m for m in CATALOG}
+
+NONE = "none"   # the choice of no model: setup writes the settings and downloads nothing
+FLASHNEXT = "flashnext"
+# The packs of the older --pack option are three catalog models.
+PACK_ALIASES = {m.bpw: m.alias for m in CATALOG if m.family == FLASHNEXT}
+
+# The setup list of each memory class, best choice first (PICKS_64, PICKS_96 and PICKS_128 in catalog.rs).
+PICKS = {
+    "64 GB": ("qwen4", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10"),
+    "96 GB": ("nemochonk", "qwen4", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10", "flash-next-96g"),
+    "128 GB": ("nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05",
+               "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017"),
+}
+
+
+def fits(entry, fit):
+    """True when the model ENTRY fits the memory class FIT (machine.Fit)."""
+    return fit.supported and entry.min_ram_gb <= int(fit.name.split()[0])
+
+
+def default_model(fit):
+    """The first pick of the class. A machine below the smallest class gets the smallest model: its check then says why
+    it does not fit."""
+    return PICKS.get(fit.name, PICKS["64 GB"])[0]
+
+
+def choice(text):
+    """The alias that TEXT names: an alias, a pack number of the older --pack option, or none. None when it is no model."""
+    word = text.strip().lower()
+    word = PACK_ALIASES.get(word, word)
+    return word if word == NONE or word in CATALOG_BY_ALIAS else None
 
 
 def resolve_catalog(alias):
@@ -96,17 +138,8 @@ def verify(ckpt):
     ckpt = Path(ckpt)
     if not ckpt.is_dir():
         return "missing", "not downloaded yet"
-    problems = [n for n in REQUIRED if not (ckpt / n).is_file()]
-    index = ckpt / "model.safetensors.index.json"
-    if not index.is_file():
-        problems.append("model.safetensors.index.json")
-    else:
-        try:
-            shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
-        except (ValueError, KeyError):
-            shards = []
-            problems.append("model.safetensors.index.json (unreadable)")
-        problems += [s for s in shards if not (ckpt / s).is_file()]
+    problems = [n for n in REQUIRED if not snapshots.has(ckpt / n)]
+    problems += snapshots.indexed(ckpt)[1] if snapshots.has(ckpt / snapshots.INDEX) else [snapshots.INDEX]
     partial = sorted(p.name for p in (ckpt / ".cache/huggingface/download").glob("*.incomplete")) \
         if (ckpt / ".cache/huggingface/download").is_dir() else []
     if partial:

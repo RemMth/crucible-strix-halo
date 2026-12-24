@@ -53,6 +53,24 @@ pub struct Load {
     pub sessions: Option<i64>,
 }
 
+/// Static engine identity reported for `GET /v1/identity` without acquiring scheduler locks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngineIdentity {
+    pub arch: String,
+    pub vocab: i64,
+    pub layers: i64,
+    pub hidden: i64,
+    pub context: i64,
+    pub streams: i64,
+    pub prefill_rows: Option<i64>,
+    pub engine_id: Option<String>,
+    pub kv_pool_op: bool,
+    pub append_op: bool,
+    pub constraint_ready: bool,
+    pub state_disk: bool,
+    pub load_seconds: Option<f64>,
+}
+
 /// The backend (EngineBackend, BatchedEngineBackend, or a test fake).
 pub trait Backend: Send + Sync {
     /// backend.submit(ids, request, **options)
@@ -66,6 +84,31 @@ pub trait Backend: Send + Sync {
         _gone: &mut dyn FnMut() -> bool,
     ) -> Res<JobRef> {
         self.submit(ids, request, options)
+    }
+    /// The choices of one n > 1 request: the same prompt and options, one request for each choice. A backend can share
+    /// the prompt work between them.
+    fn submit_choices(
+        &self,
+        ids: &[i64],
+        requests: &[Request],
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<Vec<JobRef>> {
+        let mut jobs: Vec<JobRef> = vec![];
+        for request in requests {
+            match self.submit_checked(ids, request, options, gone) {
+                Ok(job) => jobs.push(job),
+                Err(error) => {
+                    jobs.iter().for_each(|job| job.cancel());
+                    return Err(error);
+                }
+            }
+        }
+        Ok(jobs)
+    }
+    /// The sessions that the backend decodes at the same time (--streams). They limit n.
+    fn choice_slots(&self) -> i64 {
+        self.health_load().sessions.unwrap_or(1)
     }
     /// getattr(backend, "continue_job", None) is not None
     fn has_continue_job(&self) -> bool {
@@ -150,6 +193,22 @@ pub trait Backend: Send + Sync {
     fn kv_pool_snapshot(&self) -> Option<Dict> {
         None
     }
+    /// Tokens reserved by requests that wait for admission.
+    fn pending_tokens(&self) -> i64 {
+        0
+    }
+    /// Process-wide counters of completed engine jobs.
+    fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+        crate::metrics_prom::CounterSnapshot::default()
+    }
+    /// Release idle KV segments down to target_segments and wait for the result (None on non-pooled backends).
+    fn kv_pool_release(&self, _target_segments: u32) -> Res<Option<Dict>> {
+        Ok(None)
+    }
+    /// Static engine identity metadata for `GET /v1/identity`.
+    fn engine_identity(&self) -> Option<EngineIdentity> {
+        None
+    }
 }
 
 pub const LEGACY_VOCAB: i64 = 248320;
@@ -231,6 +290,11 @@ pub trait Tokenizer: Send + Sync {
     }
     fn shared_prefix_tokens(&self, _request: &Request, _ids: &[i64]) -> Res<Value> {
         Ok(Value::Int(0))
+    }
+    /// Exact grid-aligned token offsets for structural `request.cache_breakpoints` (e.g. Anthropic
+    /// `cache_control: {"type": "ephemeral"}`), verified against `ids` and capped at 16 entries.
+    fn cache_breakpoint_tokens(&self, _request: &Request, _ids: &[i64]) -> Res<Vec<i64>> {
+        Ok(Vec::new())
     }
     /// getattr(tokenizer, "prefix_marks", None)(request, ids, shared); None without it.
     fn prefix_marks(&self, _request: &Request, _ids: &[i64], _shared: &Value) -> Res<Value> {

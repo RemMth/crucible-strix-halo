@@ -7,12 +7,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from crucible_cli_fakes import make_repo, wire
+from crucible_cli_fakes import flash_build, make_repo, wire
 from crucible_cli import doctor, kernelparams, launch, machine, measured, settings as settings_mod
 
 MEM_128 = 131_156_752
 MEM_96 = 97_602_320
 MEM_64 = 64_047_888
+MEM_40 = 40 * 1024 * 1024
 GTT_96 = "amdgpu.gttsize=94208 ttm.pages_limit=24117248"   # 92 GiB: MemTotal 93 GiB less 1 GiB, as 124 of 125 on the test machine
 
 # The server command of a 128 GB machine before machine.py: the measured flags (README table) and the same order.
@@ -31,11 +32,11 @@ class Base(unittest.TestCase):
 
     def settings(self, mem, **kw):
         host = wire(self.t, mem_total_kb=mem)
-        return host, settings_mod.build(self.repo, host, **kw)
+        return host, flash_build(self.repo, host, **kw)
 
     def checks(self, mem, gtt=133_000_000_000, **kw):
         host = wire(self.t, mem_total_kb=mem, gtt=gtt)
-        return {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host, **kw))}
+        return {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host, **kw))}
 
 
 class FitTest(Base):
@@ -67,14 +68,18 @@ class FitTest(Base):
     def test_the_class_edges(self):
         self.assertEqual(machine.fit(machine.FULL_MIN_KB - 1).name, machine.fit(machine.MID_MIN_KB).name)
         self.assertTrue(machine.fit(machine.MID_MIN_KB).supported)
-        self.assertFalse(machine.fit(machine.MID_MIN_KB - 1).supported)
+        self.assertEqual(machine.fit(machine.MID_MIN_KB - 1).name, machine.fit(machine.LOW_MIN_KB).name)
+        self.assertFalse(machine.fit(machine.LOW_MIN_KB - 1).supported)
 
-    def test_a_64_gb_machine_is_not_supported_and_says_why(self):
+    def test_a_64_gb_machine_is_supported_and_no_flash_next_pack_fits_it(self):
         f = machine.fit(MEM_64)
-        self.assertFalse(f.supported)
-        self.assertEqual(f.packs, ())
-        for word in ("96 GB", "3.05 pack", "9 GiB", "61 GiB"):
-            self.assertIn(word, machine.refusal(MEM_64))
+        self.assertEqual((f.name, f.supported, f.packs), ("64 GB", True, ()))
+
+    def test_a_machine_below_56_gib_is_not_supported_and_says_why(self):
+        f = machine.fit(MEM_40)
+        self.assertEqual((f.name, f.supported, f.packs), ("small", False, ()))
+        for word in ("64 GB, 96 GB or 128 GB", "40 GiB", "512 MB"):
+            self.assertIn(word, machine.refusal(MEM_40))
 
     def test_the_gtt_values_follow_the_memory(self):
         self.assertEqual(machine.gtt_params(MEM_96), GTT_96)
@@ -84,9 +89,9 @@ class FitTest(Base):
 class SettingsTest(Base):
     def test_defaults_follow_the_machine(self):
         _, s = self.settings(MEM_96)
-        self.assertEqual((s.pack, s.streams, s.ctx, s.short_streams), ("3.05", 2, 262144, 0))
+        self.assertEqual((s.pack, s.streams, s.ctx, s.short_streams), ("3.05", None, None, 0))
         _, s = self.settings(MEM_128)
-        self.assertEqual((s.pack, s.streams, s.ctx), ("4.05", 4, 262144))
+        self.assertEqual((s.pack, s.streams, s.ctx), ("4.05", None, None))
 
     def test_the_user_choice_wins(self):
         _, s = self.settings(MEM_96, pack="4.05", streams=3)
@@ -102,28 +107,31 @@ class SettingsTest(Base):
     def test_layouts_of_a_128_gb_machine_do_not_change(self):
         for name, want in measured.LAYOUTS.items():
             _, s = self.settings(MEM_128, layout=name)
-            self.assertEqual((s.streams, s.ctx, s.short_streams, s.short_ctx), want)
+            expected = (None, None, 0, 0) if name == "default" else want
+            self.assertEqual((s.streams, s.ctx, s.short_streams, s.short_ctx), expected)
 
 
 class CommandTest(Base):
-    def test_the_128_gb_command_is_the_measured_one(self):
+    def test_the_128_gb_command_delegates_auto_fit_and_keeps_measured_env(self):
         _, s = self.settings(MEM_128)
         env, argv = launch.server_command(s, "/py")
-        i = argv.index("--streams")
-        self.assertEqual(argv[i:i + len(ARGV_128_TAIL)], ARGV_128_TAIL)
+        for flag in ("--streams", "--ctx", "--prefill", "--conversation-cache-mib", "--host-reserve-mib", "--vision"):
+            self.assertNotIn(flag, argv)
+        self.assertEqual(argv[argv.index("--default-thinking") + 1], "on")
         self.assertEqual(env, {**measured.ENV, **launch.own_head_env(s)})
-        # A Settings object without a machine (older callers, tests) gives the same command.
+        # A Settings object without a machine (older callers, tests) gives the same auto-fit delegation.
         bare = settings_mod.Settings(repo=self.repo)
-        self.assertEqual(launch.server_command(bare, "/py")[1][i:i + len(ARGV_128_TAIL)], ARGV_128_TAIL)
+        _, bare_argv = launch.server_command(bare, "/py")
+        for flag in ("--streams", "--ctx", "--prefill", "--conversation-cache-mib", "--host-reserve-mib"):
+            self.assertNotIn(flag, bare_argv)
 
     def test_the_96_gb_command(self):
         _, s = self.settings(MEM_96)
         _, argv = launch.server_command(s, "/py")
-        i = argv.index("--streams")
-        self.assertEqual(argv[i:i + 10], ["--streams", "2", "--ctx", "262144", "--prefill", "4096",
-                                          "--conversation-cache-mib", "4096", "--host-reserve-mib", "11264"])
-        self.assertIn("Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5", argv[2])
-        self.assertIn("--vision", argv)
+        for flag in ("--streams", "--ctx", "--prefill", "--conversation-cache-mib", "--host-reserve-mib", "--vision"):
+            self.assertNotIn(flag, argv)
+        self.assertEqual(argv[2], "flash-next-96g")
+        self.assertEqual(argv[argv.index("--default-thinking") + 1], "on")
 
 
 class DoctorTest(Base):
@@ -136,7 +144,7 @@ class DoctorTest(Base):
         r = self.checks(MEM_96, gtt=94208 * 2 ** 20)
         self.assertEqual(r["memory"].status, "pass", r["memory"].fix)
         self.assertIn("3.05 pack", r["memory"].detail)
-        self.assertIn("2 sessions of 262,144 tokens", r["memory"].detail)
+        self.assertIn("the server fits to the free memory", r["memory"].detail)
         self.assertEqual(r["gtt"].status, "pass", r["gtt"].detail)
 
     def test_96_gb_refuses_the_4_05_pack(self):
@@ -162,7 +170,7 @@ class DoctorTest(Base):
             (host.proc / "meminfo").write_text(meminfo)
         if vram is not None:
             (Path(host.sysfs) / "class/drm/card0/device/mem_info_vram_total").write_text(f"{vram}\n")
-        return {r.id: r for r in doctor.run_checks(host, settings_mod.build(self.repo, host))}
+        return {r.id: r for r in doctor.run_checks(host, flash_build(self.repo, host))}
 
     def test_no_memtotal_gives_the_unknown_fail_not_a_crash(self):
         # machine.fit(None) is the 128 GB class, so the 96 GB branch formatted None.
@@ -193,8 +201,11 @@ class DoctorTest(Base):
         self.assertNotIn("UMA frame buffer", full.detail)
 
 
+QUESTION = "Model: type a number, an alias or none"
+
+
 class SetupTextTest(Base):
-    """The setup question, the pack loop and the --layout help on a 96 GB and a 64 GB machine."""
+    """The model question, its loop and the --layout help on a 96 GB and a 64 GB machine."""
 
     def ask_pack(self, mem, answers):
         from crucible_cli import cli
@@ -207,38 +218,24 @@ class SetupTextTest(Base):
 
         def ask(question, default):
             seen.append(question)
-            if question.startswith(("Pack", "Type")):
+            if question.startswith("Model:"):
                 return next(it)
             return default
         host.prompt = ask
+        cli._choose_model(args, host, self.repo)
         cli._ask_settings(args, host, self.repo)
-        return args.pack, [q for q in seen if q.startswith(("Pack", "Type"))]
+        return args.model, [q for q in seen if q.startswith("Model:")]
 
-    def test_the_96_gb_pack_loop_does_not_take_4_05(self):
-        pack, asked = self.ask_pack(MEM_96, ["4.05", "3.05"])
-        self.assertEqual(pack, "3.05")
-        self.assertEqual(len(asked), 2)
-        self.assertNotIn("4.05 or 3.05", asked[1])
+    def test_the_96_gb_model_loop_does_not_take_4_05(self):
+        self.assertEqual(self.ask_pack(MEM_96, ["4.05", "4.18", "3.05"]), ("flash-next-96g", 3 * [QUESTION]))
 
-    def test_the_128_gb_pack_question_does_not_change(self):
-        # The question of the setup before the memory classes, with the 4.18 pack.
-        pack, asked = self.ask_pack(MEM_128, ["4.05"])
-        self.assertEqual((pack, asked), ("4.05", ["Pack: 4.05 (best quality, 107 GB), 4.18 (the same quality, slower, "
-                                                  "122 GB) or 3.05 (smaller, 85 GB)"]))
+    def test_the_128_gb_machine_takes_each_pack_number(self):
+        for pack, alias in (("4.05", "flash-next"), ("4.18", "flash-next-4.18"), ("3.05", "flash-next-96g")):
+            self.assertIn(pack, machine.fit(MEM_128).packs)
+            self.assertEqual(self.ask_pack(MEM_128, [pack]), (alias, [QUESTION]))
 
-    def test_the_128_gb_class_takes_the_4_18_pack_and_the_96_gb_class_does_not(self):
-        self.assertIn("4.18", machine.fit(MEM_128).packs)
-        pack, asked = self.ask_pack(MEM_128, ["4.18"])
-        self.assertEqual((pack, len(asked)), ("4.18", 1))
-        self.assertNotIn("4.18", machine.fit(MEM_96).packs)
-        pack, asked = self.ask_pack(MEM_96, ["4.18", "3.05"])
-        self.assertEqual((pack, len(asked)), ("3.05", 2))
-
-    def test_the_64_gb_question_does_not_say_that_3_05_fits(self):
-        pack, asked = self.ask_pack(MEM_64, ["3.05"])
-        self.assertNotIn("no room for the 4.05 pack", asked[0])
-        self.assertIn("doctor", asked[0])
-        self.assertIn("96 GB", asked[0])
+    def test_the_64_gb_machine_takes_no_pack(self):
+        self.assertEqual(self.ask_pack(MEM_64, ["3.05", "qwen4"]), ("qwen4", 2 * [QUESTION]))
 
     def test_the_layout_help_names_the_machine_class(self):
         from crucible_cli import cli

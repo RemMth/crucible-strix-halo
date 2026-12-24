@@ -1,5 +1,6 @@
 // Bulk prefill launches that merge grid chunks (prefill-moe lesson 1).
 #pragma once
+#include "../../gfx1151/limits.h"
 #include "../../layers/kernels/qsa_union_lds.h"
 #include <algorithm>
 #include <cerrno>
@@ -10,10 +11,6 @@
 #include <vector>
 
 namespace crucible {
-// Most rows in one bulk prefill launch. Every layer's GDN and QSA kernels still
-// run in kPrefillCoreRows parts; the GEMMs (MoE experts, dense projections)
-// see all rows of the launch, so each decoded expert weight serves more rows.
-constexpr int kMaxPrefillLaunchRows = 32768;
 // Rows of one GDN or QSA core part inside a launch (engine.hip kPrefillCoreRows). A merge needs a grid of whole
 // parts: the core scratch holds min(grid, parts) rows, and a launch cuts its parts from its own start.
 constexpr int kPrefillLaunchCoreRows = 2048;
@@ -46,17 +43,16 @@ constexpr int kDefaultPrefillLaunchGrid = 4096;
 // with a ready decoder, as it is for a request that resumes from a cached 4,096 k point.
 constexpr int kPrefillJoinSmallRows = 8;
 
-// MTP warm-up stop for bulk launch merging: on Qwen4, RunPrompt and BatchSpecHooks::Chunk warm MTP in
-// PrefillGridPieces(R, step) slices so CopyPrefillStacks / PromptStacks() always stays <= step, allowing merged
-// bulk launches for every mtp_prefix (including full-prompt 0 and wide windows). Flash-Next keeps warm_start.
+// MTP warm-up stop for bulk launch merging. RunPrompt and BatchSpecHooks::Chunk warm MTP in PrefillGridPieces(R, step)
+// slices, so CopyPrefillStacks / PromptStacks() always stays <= step and a launch can pass the warm-up start. Qwen4
+// lifts the stop for every mtp_prefix (including full-prompt 0 and wide windows); Flash-Next lifts it for windows of 1
+// to step rows. JoinLaunch and the plan without joins (its ledger and cut window) must use this one rule.
 constexpr size_t PrefillWarmupStop(int mtp_prefix, int step, size_t warm_start) {
 #ifdef QWEN4_MODEL_TARGET
   (void)mtp_prefix;
   return step > 0 ? SIZE_MAX : warm_start;
 #else
-  (void)mtp_prefix;
-  (void)step;
-  return warm_start;
+  return step > 0 && mtp_prefix > 0 && mtp_prefix <= step ? SIZE_MAX : warm_start;
 #endif
 }
 
