@@ -108,6 +108,10 @@ pub struct ChooseOptions {
     pub burst_short_rows: i64,
     /// True when every ready decoder has just completed prefill in the current burst (no established stream waiting).
     pub burst_fresh: bool,
+    /// Uncached-token ceiling for ShortRequestFirst (`0` keeps the stock shortest-remaining pick).
+    pub short_first_tokens: i64,
+    /// Anti-starvation wait for a long pending prefill, in seconds.
+    pub short_first_max_wait_s: f64,
 }
 
 impl Default for ChooseOptions {
@@ -119,6 +123,8 @@ impl Default for ChooseOptions {
             burst_drain_max: BURST_DRAIN_MAX_SECONDS,
             burst_short_rows: BURST_SHORT_ROWS,
             burst_fresh: false,
+            short_first_tokens: 0,
+            short_first_max_wait_s: 0.0,
         }
     }
 }
@@ -151,7 +157,15 @@ pub fn choose_with(
     if !ready.is_empty() && now - last_step >= decode_bound {
         return Some(Action::Step(ready.to_vec()));
     }
-    Some(Action::Prefill(next_prefill(now, pending, rate, options.aging, options.aging_floor)))
+    Some(Action::Prefill(next_prefill(
+        now,
+        pending,
+        rate,
+        options.aging,
+        options.aging_floor,
+        options.short_first_tokens,
+        options.short_first_max_wait_s,
+    )))
 }
 
 /// server/batch_scheduler.py: packed_mode with the default leave.
@@ -184,10 +198,33 @@ fn min_by<T: Copy, K: PartialOrd>(items: impl Iterator<Item = T>, key: impl Fn(&
 }
 
 /// server/batch_scheduler.py: _next_prefill
-fn next_prefill(now: f64, pending: &[PendingPrefill], rate: f64, aging: f64, aging_floor: f64) -> u64 {
+fn next_prefill(
+    now: f64,
+    pending: &[PendingPrefill],
+    rate: f64,
+    aging: f64,
+    aging_floor: f64,
+    short_first_tokens: i64,
+    short_first_max_wait_s: f64,
+) -> u64 {
     let fifo = |item: &&PendingPrefill| (item.admitted_at, item.request_id);
     if let Some(first) = min_by(pending.iter().filter(|item| item.continuation), fifo) {
         return first.request_id;
+    }
+    if short_first_tokens > 0 {
+        let packed: Vec<(u64, i64, f64, bool)> = pending
+            .iter()
+            .map(|item| (item.request_id, item.remaining, item.admitted_at, item.continuation))
+            .collect();
+        let cfg = super::ttft_opt::TtftOptConfig {
+            short_first_tokens,
+            short_first_max_wait_ms: (short_first_max_wait_s * 1000.0).round() as i64,
+            prefix_evict_app: true,
+            async_prep: true,
+        };
+        if let Some(id) = super::ttft_opt::short_first_prefill(now, &packed, &cfg) {
+            return id;
+        }
     }
     let budget = |rows: i64| -> f64 {
         let r = rows.max(0) as f64;

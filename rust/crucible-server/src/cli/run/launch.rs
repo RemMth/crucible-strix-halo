@@ -89,6 +89,10 @@ impl Plan {
             "crucible_ablate_enabled" => env_present("CRUCIBLE_ABLATE"),
             "crucible_nemo_trunk_enabled" => env_present("CRUCIBLE_NEMO_TRUNK"),
             "crucible_pd_config_enabled" => env_present("CRUCIBLE_PD_CONFIG"),
+            "short_first_tokens" => self.short_first_tokens,
+            "short_first_max_wait_ms" => self.short_first_max_wait_ms,
+            "prefix_evict_policy" => if self.prefix_evict_app { "app" } else { "lru" },
+            "async_prep" => self.async_prep,
         })
     }
 }
@@ -137,7 +141,11 @@ fn start_backend<S: Startup>(s: &mut S, p: &Plan, held: &mut Held<S::Obj>) -> R<
         .kw("lookup", A::int(p.lookup))
         .kw("mtp_window", A::int(p.mtp_window))
         .kw("fit", A::str(&p.fit))
-        .kw("log_prefix_cache", A::bool(p.log_prefix_cache));
+        .kw("log_prefix_cache", A::bool(p.log_prefix_cache))
+        .kw("short_first_tokens", A::int(p.short_first_tokens))
+        .kw("short_first_max_wait_ms", A::int(p.short_first_max_wait_ms))
+        .kw("prefix_evict_policy", A::str(if p.prefix_evict_app { "app" } else { "lru" }))
+        .kw("async_prep", A::int(i64::from(p.async_prep)));
     let b = s.batched_backend(call)?;
     held.backend = Some(b.clone());
     s.set_attr(&b, "draft_detail", Value::Bool(p.draft_stats))?;
@@ -191,7 +199,8 @@ fn build_service<S: Startup>(
         .kw("rope_word", p.rope_word.as_deref().map(A::str).unwrap_or_else(A::none))
         .kw("api_key", obj(api_gate))
         .kw("lenient_fields", A::bool(p.lenient_fields))
-        .kw("extend_tool_tails", A::bool(p.extend_tool_tails));
+        .kw("extend_tool_tails", A::bool(p.extend_tool_tails))
+        .kw("async_prep", A::bool(p.async_prep));
     if !p.model_aliases.is_empty() {
         call = call.kw("model_aliases", A::strs(&p.model_aliases));
     }

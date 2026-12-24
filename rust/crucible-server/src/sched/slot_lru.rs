@@ -122,6 +122,29 @@ pub struct SlotLruEntry {
     prev_heat: u32,
     pub last_active_at: f64,
     pub last_outcome: Option<SlotFinishReason>,
+    /// Logical turn tick of the last acquire/finish on this slot.
+    pub last_tick: u64,
+    /// Completed revisits of the resident session.
+    pub visits: u32,
+    /// True when a later context edit or overwrite left this suffix unused.
+    pub superseded: bool,
+}
+
+/// Slot eviction policy. `App` is agent-aware; `Lru` is plain recency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixEvictPolicy {
+    App,
+    Lru,
+}
+
+impl PrefixEvictPolicy {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "app" => Some(Self::App),
+            "lru" => Some(Self::Lru),
+            _ => None,
+        }
+    }
 }
 
 /// Counters recorded by `SlotEvictionTracker` for observability and verification.
@@ -141,6 +164,8 @@ pub struct SlotEvictionTracker {
     config: SlotEvictionConfig,
     slots: Vec<SlotLruEntry>,
     stats: SlotEvictionStats,
+    policy: PrefixEvictPolicy,
+    tick: u64,
 }
 
 impl Default for SlotEvictionTracker {
@@ -151,7 +176,29 @@ impl Default for SlotEvictionTracker {
 
 impl SlotEvictionTracker {
     pub fn new(config: SlotEvictionConfig) -> Self {
-        Self { config, slots: Vec::new(), stats: SlotEvictionStats::default() }
+        Self {
+            config,
+            slots: Vec::new(),
+            stats: SlotEvictionStats::default(),
+            policy: PrefixEvictPolicy::App,
+            tick: 0,
+        }
+    }
+
+    pub fn set_policy(&mut self, policy: PrefixEvictPolicy) {
+        self.policy = policy;
+        if policy == PrefixEvictPolicy::Lru {
+            self.config = SlotEvictionConfig::plain_lru();
+        }
+    }
+
+    pub fn policy(&self) -> PrefixEvictPolicy {
+        self.policy
+    }
+
+    fn bump_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
     }
 
     pub fn config(&self) -> &SlotEvictionConfig {
@@ -184,6 +231,9 @@ impl SlotEvictionTracker {
                 prev_heat: 0,
                 last_active_at: now,
                 last_outcome: None,
+                last_tick: 0,
+                visits: 0,
+                superseded: false,
             });
         }
     }
@@ -347,7 +397,32 @@ impl SlotEvictionTracker {
         self.config.bonus_scale_s > 0.0 && Self::is_hot_large_entry(entry) && eff_idle < 0.0
     }
 
+    fn is_leaf_or_superseded(entry: &SlotLruEntry) -> bool {
+        entry.superseded || entry.visits <= 1 || matches!(entry.last_outcome, Some(SlotFinishReason::Stop | SlotFinishReason::Cancelled))
+    }
+
     fn compare_eviction_priority(&self, a: &SlotLruEntry, b: &SlotLruEntry, now: f64) -> Ordering {
+        if self.policy == PrefixEvictPolicy::Lru {
+            return b
+                .last_active_at
+                .total_cmp(&a.last_active_at)
+                .then_with(|| b.slot_id.cmp(&a.slot_id));
+        }
+        if self.policy == PrefixEvictPolicy::App {
+            let leaf_a = Self::is_leaf_or_superseded(a);
+            let leaf_b = Self::is_leaf_or_superseded(b);
+            // Evict dead / one-shot / superseded leaves before live session checkpoints.
+            if leaf_a != leaf_b {
+                return leaf_a.cmp(&leaf_b);
+            }
+            let gap_a = self.tick.saturating_sub(a.last_tick);
+            let gap_b = self.tick.saturating_sub(b.last_tick);
+            // A busy burst of short tool-calls advances `tick` without wall-clock aging a large
+            // returning session out of the pool: compare interleaved request gaps first.
+            if gap_a != gap_b && (leaf_a || a.cached_tokens < 100_000 || b.cached_tokens < 100_000) {
+                return gap_a.cmp(&gap_b);
+            }
+        }
         let ea = self.config.effective_idle_seconds(a, now);
         let eb = self.config.effective_idle_seconds(b, now);
         let pa = self.is_protected_hot_large(a, ea);
@@ -400,7 +475,13 @@ impl SlotEvictionTracker {
             return Err("slot is already busy");
         }
         self.stats.opens += 1;
+        let tick = self.bump_tick();
+        let entry = self.slots.get_mut(slot_id).expect("slot_id checked");
         let same = entry.session_key.is_some() && Self::matches_session(entry, session_key, prompt_tokens, prefix_tokens);
+        let prefix_edited = !entry.prefix_tokens.is_empty()
+            && !prefix_tokens.is_empty()
+            && entry.prefix_tokens != prefix_tokens
+            && entry.prefix_tokens.iter().zip(prefix_tokens).any(|(a, b)| a != b);
         let evicted = match entry.session_key {
             Some(_) if same => {
                 self.stats.session_hits += 1;
@@ -408,6 +489,8 @@ impl SlotEvictionTracker {
                 if prefix_tokens.len() > entry.prefix_tokens.len() {
                     entry.prefix_tokens = prefix_tokens.to_vec();
                 }
+                entry.visits = entry.visits.saturating_add(1);
+                entry.superseded = prefix_edited;
                 false
             }
             Some(_) => {
@@ -421,6 +504,8 @@ impl SlotEvictionTracker {
                 entry.heat = 0;
                 entry.prev_heat = 0;
                 entry.last_outcome = None;
+                entry.visits = 1;
+                entry.superseded = false;
                 true
             }
             None => {
@@ -431,6 +516,8 @@ impl SlotEvictionTracker {
                 entry.heat = 0;
                 entry.prev_heat = 0;
                 entry.last_outcome = None;
+                entry.visits = 1;
+                entry.superseded = false;
                 false
             }
         };
@@ -438,6 +525,7 @@ impl SlotEvictionTracker {
         entry.active_request_id = Some(request_id);
         entry.last_request_id = Some(request_id);
         entry.last_active_at = now;
+        entry.last_tick = tick;
         Ok(evicted)
     }
 
@@ -657,6 +745,9 @@ mod tests {
             prev_heat: 3,
             last_active_at: 85.0, // idle 15s (older than helper!)
             last_outcome: Some(SlotFinishReason::ToolCalls),
+            last_tick: 0,
+            visits: 3,
+            superseded: false,
         };
         let helper = SlotLruEntry {
             slot_id: 1,
@@ -671,6 +762,9 @@ mod tests {
             prev_heat: 0,
             last_active_at: 98.0, // idle 2s (more recent than main_coding!)
             last_outcome: Some(SlotFinishReason::Stop),
+            last_tick: 0,
+            visits: 1,
+            superseded: false,
         };
         let eff_main = cfg.effective_idle_seconds(&main_coding, now);
         let eff_helper = cfg.effective_idle_seconds(&helper, now);
@@ -937,6 +1031,9 @@ mod tests {
             prev_heat: heat,
             last_active_at,
             last_outcome: Some(if heat > 0 { SlotFinishReason::ToolCalls } else { SlotFinishReason::Stop }),
+            last_tick: 0,
+            visits: if heat > 0 { 2 } else { 1 },
+            superseded: false,
         };
         let samples = [
             entry(0, 214_000, 2, 980.0), // protected hot, older

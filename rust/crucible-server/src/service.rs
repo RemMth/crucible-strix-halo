@@ -77,6 +77,8 @@ pub struct ServiceOptions {
     pub rope_word: Option<String>,
     pub lenient_fields: bool,
     pub extend_tool_tails: bool,
+    /// Overlap CPU request prep on the prep pool (`--async-prep`, default true).
+    pub async_prep: bool,
 }
 
 impl Default for ServiceOptions {
@@ -105,6 +107,7 @@ impl Default for ServiceOptions {
             rope_word: None,
             lenient_fields: true,
             extend_tool_tails: false,
+            async_prep: true,
         }
     }
 }

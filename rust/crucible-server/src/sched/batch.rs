@@ -14,7 +14,8 @@ use super::lines::{self, int_of, TraceEntry};
 use super::link::EngineLink;
 use super::payload::Payload;
 use super::scheduler::{ENCODER_SLICE_SECONDS, INTERLEAVE_MIN_ROWS, PACK_ENTER};
-use super::slot_lru::{SlotEvictionTracker, SlotFinishReason};
+use super::slot_lru::{PrefixEvictPolicy, SlotEvictionTracker, SlotFinishReason};
+use super::ttft_opt::{PrefixIndex, TtftOptConfig};
 use super::sync::lock;
 use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
@@ -316,6 +317,12 @@ pub struct Batch {
     pub(super) prefix_grid: Option<usize>,
     pub(super) prefix_min_cut: usize,
     pub(super) prefix_waits: HashMap<usize, u64>,
+    /// Incremental prefix buckets used when `--async-prep 1`.
+    pub(super) prefix_index: PrefixIndex,
+    /// Waiting-queue keys currently stored in `prefix_index`.
+    pub(super) prefix_index_jobs: HashMap<usize, Arc<SchedJob>>,
+    /// TTFT scheduler / eviction / prep knobs (`--short-first-*`, `--prefix-evict-policy`, `--async-prep`).
+    pub ttft: TtftOptConfig,
     pub prefill_batch_op: bool,
     pub prefill_batch_rows: Option<i64>,
     pub prefill_rate: f64,
@@ -373,11 +380,26 @@ impl Drop for InFlightGuard {
 impl Batch {
     /// A worker state with the class defaults of BatchedEngineBackend (object.__new__ in the Python tests).
     pub fn new(shared: Arc<Shared>, link: Arc<dyn EngineLink>) -> Batch {
-        let (vocab, layers, ping, loop_pass_banks) = {
+        Self::new_inner(shared, link)
+    }
+
+    fn new_inner(shared: Arc<Shared>, link: Arc<dyn EngineLink>) -> Batch {
+        let (vocab, layers, ping, loop_pass_banks, ttft) = {
             let config = shared.config();
-            (config.model.vocab, config.model.layers, config.ping_op, config.loop_pass_banks)
+            (
+                config.model.vocab,
+                config.model.layers,
+                config.ping_op,
+                config.loop_pass_banks,
+                TtftOptConfig {
+                    short_first_tokens: config.short_first_tokens,
+                    short_first_max_wait_ms: config.short_first_max_wait_ms,
+                    prefix_evict_app: config.prefix_evict_app,
+                    async_prep: config.async_prep,
+                },
+            )
         };
-        Batch {
+        let batch = Batch {
             shared,
             link,
             active: IndexMap::new(),
@@ -402,6 +424,9 @@ impl Batch {
             prefix_grid: None,
             prefix_min_cut: 0,
             prefix_waits: HashMap::new(),
+            prefix_index: PrefixIndex::default(),
+            prefix_index_jobs: HashMap::new(),
+            ttft,
             prefill_batch_op: false,
             prefill_batch_rows: None,
             prefill_rate: 1000.0,
@@ -438,7 +463,10 @@ impl Batch {
             command_stub: None,
             open_stub: None,
             stage_stub: None,
-        }
+        };
+        let mut batch = batch;
+        batch.apply_ttft_opt(batch.ttft.clone());
+        batch
     }
 
     pub(super) fn mono(&self) -> f64 {
@@ -828,7 +856,34 @@ impl Batch {
         self.kept.clear();
         self.free_contexts = self.expected_contexts.clone();
         self.slot_lru.configure_slots(&self.expected_contexts, self.mono());
+        self.prefix_index.clear();
+        self.prefix_index_jobs.clear();
         self.sync_count();
+    }
+
+    pub fn apply_ttft_opt(&mut self, cfg: TtftOptConfig) {
+        let policy = if cfg.prefix_evict_app { PrefixEvictPolicy::App } else { PrefixEvictPolicy::Lru };
+        self.slot_lru.set_policy(policy);
+        self.ttft = cfg;
+    }
+
+    pub(super) fn index_prefix_job(&mut self, job: &Arc<SchedJob>) {
+        if !self.ttft.async_prep {
+            return;
+        }
+        let ids = super::ttft_opt::job_ids(job);
+        if ids.is_empty() {
+            return;
+        }
+        let take = self.prefix_grid.unwrap_or(64).max(1);
+        let fingerprint = super::ttft_opt::prefix_fingerprint(&ids, take);
+        self.prefix_index.insert(job.key(), fingerprint);
+        self.prefix_index_jobs.insert(job.key(), job.clone());
+    }
+
+    pub(super) fn unindex_prefix_job(&mut self, job: &Arc<SchedJob>) {
+        self.prefix_index.remove(job.key());
+        self.prefix_index_jobs.remove(&job.key());
     }
 }
 

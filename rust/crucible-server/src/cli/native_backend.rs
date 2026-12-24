@@ -227,6 +227,18 @@ pub fn build_native_backend_with_mode(
     if let Some(v) = arg_bool(call.get("log_prefix_cache")) {
         opts.log_prefix_cache = v;
     }
+    if let Some(v) = arg_int(call.get("short_first_tokens")) {
+        opts.short_first_tokens = v.max(0);
+    }
+    if let Some(v) = arg_int(call.get("short_first_max_wait_ms")) {
+        opts.short_first_max_wait_ms = v.max(0);
+    }
+    if let Some(v) = arg_str(call.get("prefix_evict_policy")) {
+        opts.prefix_evict_app = v != "lru";
+    }
+    if let Some(v) = arg_int(call.get("async_prep")) {
+        opts.async_prep = v != 0;
+    }
     let ckpt_path = std::path::PathBuf::from(&opts.checkpoint);
     let detected_family = super::family::detect_family(&ckpt_path);
     let plugin_env = std::env::var("CRUCIBLE_PLUGIN_DIR").ok();

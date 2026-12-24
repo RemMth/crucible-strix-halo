@@ -236,8 +236,10 @@ impl Batch {
         self.kv_pool_blocked = false;
         let mut looped_blocked = false;
         let snapshot: Vec<Arc<SchedJob>> = self.waiting.iter().cloned().collect();
-        for (idx, job) in snapshot.iter().enumerate() {
-            match self.evaluate_waiting_candidate(idx, job, &snapshot, &mut looped_blocked)? {
+        let order = super::super::ttft_opt::short_first_order(&snapshot, self.mono(), &self.ttft);
+        let ordered: Vec<Arc<SchedJob>> = order.iter().map(|&idx| snapshot[idx].clone()).collect();
+        for (idx, job) in ordered.iter().enumerate() {
+            match self.evaluate_waiting_candidate(idx, job, &ordered, &mut looped_blocked)? {
                 CandidateOutcome::Skip => continue,
                 CandidateOutcome::Wait => return Ok(false),
                 CandidateOutcome::Done(result) => return Ok(result),
@@ -486,6 +488,7 @@ impl Batch {
         self.pd_retries.remove(&job.key());
         self.compile_waits.remove(&job.key());
         self.prefix_waits.remove(&job.key());
+        self.unindex_prefix_job(job);
         if self.state_disk {
             self.staging.remove(&job.key());
             self.queued_polls.remove(&job.key());

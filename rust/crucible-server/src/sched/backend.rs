@@ -370,6 +370,14 @@ pub struct EngineConfig {
     pub append_op: bool,
     /// The engine can open a request as a copy of a slot that just ended its prompt (fork.rs).
     pub fork_op: bool,
+    /// ShortRequestFirst uncached-token ceiling (`0` disables).
+    pub short_first_tokens: i64,
+    /// ShortRequestFirst anti-starvation wait in milliseconds.
+    pub short_first_max_wait_ms: i64,
+    /// Adaptive prefix eviction (`true`) versus plain LRU (`false`).
+    pub prefix_evict_app: bool,
+    /// Async CPU prep and incremental prefix index.
+    pub async_prep: bool,
 }
 
 impl Default for EngineConfig {
@@ -415,6 +423,10 @@ impl Default for EngineConfig {
             cache_breakpoints_op: false,
             append_op: false,
             fork_op: false,
+            short_first_tokens: crate::sched::ttft_opt::DEFAULT_SHORT_FIRST_TOKENS,
+            short_first_max_wait_ms: crate::sched::ttft_opt::DEFAULT_SHORT_FIRST_MAX_WAIT_MS,
+            prefix_evict_app: true,
+            async_prep: true,
         }
     }
 }

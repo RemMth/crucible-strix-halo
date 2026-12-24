@@ -112,8 +112,25 @@ impl Batch {
         // Siblings that cannot fork read this prefix after the leader's prompt. A fork copies the slot, and a cut would
         // only change the prefill chunks of the leader.
         let siblings = self.siblings.iter().filter(|s| !s.leader().is_some_and(|leader| self.forks(&leader)));
-        let peers = self.waiting.iter().chain(siblings);
-        let cut = peers.map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
+        let cut = if self.ttft.async_prep {
+            let ids = crate::sched::ttft_opt::job_ids(job);
+            let fingerprint = crate::sched::ttft_opt::prefix_fingerprint(&ids, grid.max(1));
+            let mut best = 0usize;
+            let self_key = job as *const SchedJob as usize;
+            for key in self.prefix_index.peers(fingerprint) {
+                if *key == self_key {
+                    continue;
+                }
+                if let Some(other) = self.prefix_index_jobs.get(key) {
+                    best = best.max(common_rows(job, other, stable, grid));
+                }
+            }
+            // Indexed siblings may not yet sit in waiting; keep the original sibling walk as a fallback.
+            best.max(siblings.map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0))
+        } else {
+            let peers = self.waiting.iter().chain(siblings);
+            peers.map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0)
+        };
         if cut > marked {
             if cut >= self.prefix_min_cut {
                 (cut, Some(cut))
@@ -140,6 +157,21 @@ impl Batch {
         // Request IDs never repeat. A cancelled producer disappears before the next admission pass.
         if let Some(entry) = self.prefix_waits.get(&job.key()).and_then(|id| self.active.get(id)) {
             return !entry.ready && entry.prefilled < entry.prefix_cut as i64;
+        }
+        if self.ttft.async_prep {
+            let ids = crate::sched::ttft_opt::job_ids(job);
+            let fingerprint = crate::sched::ttft_opt::prefix_fingerprint(&ids, grid.max(1));
+            for key in self.prefix_index.peers(fingerprint) {
+                let Some(other) = self.prefix_index_jobs.get(key) else { continue };
+                let Some((&id, entry)) = self.active.iter().find(|(_, entry)| entry.job.key() == other.key()) else {
+                    continue;
+                };
+                let cut = entry.prefix_cut;
+                if cut > 0 && !entry.ready && entry.prefilled < cut as i64 && common_rows(&entry.job, job, cut, grid) == cut {
+                    self.prefix_waits.insert(job.key(), id);
+                    return true;
+                }
+            }
         }
         for (&id, entry) in &self.active {
             let cut = entry.prefix_cut;

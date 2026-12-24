@@ -550,6 +550,7 @@ impl Startup for NativeStartup {
         o.rope_word = kw_str(&call, "rope_word");
         o.lenient_fields = kw_bool_opt(&call, "lenient_fields").unwrap_or(o.lenient_fields);
         o.extend_tool_tails = kw_bool_opt(&call, "extend_tool_tails").unwrap_or(o.extend_tool_tails);
+        o.async_prep = kw_bool_opt(&call, "async_prep").unwrap_or(o.async_prep);
         let api_key = match kw_obj(&call, "api_key") {
             Some(NativeObj::KeyGate(k)) => Some(k.clone()),
             _ => None,

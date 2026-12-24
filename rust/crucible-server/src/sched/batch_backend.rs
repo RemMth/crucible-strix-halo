@@ -70,6 +70,10 @@ pub struct BatchOptions {
     pub draft_detail: bool,
     /// Opt-in per-request prefix-cache hit/miss stderr telemetry (`--log-prefix-cache` / `CRUCIBLE_LOG_PREFIX_CACHE=1`).
     pub log_prefix_cache: bool,
+    pub short_first_tokens: i64,
+    pub short_first_max_wait_ms: i64,
+    pub prefix_evict_app: bool,
+    pub async_prep: bool,
     /// os.environ (None: the process environment)
     pub environ: Option<Environ>,
     /// The test's Popen patch: this command in place of the executable (the engine arguments follow it).
@@ -119,6 +123,10 @@ impl Default for BatchOptions {
             fit: "auto".into(),
             draft_detail: false,
             log_prefix_cache: false,
+            short_first_tokens: super::ttft_opt::DEFAULT_SHORT_FIRST_TOKENS,
+            short_first_max_wait_ms: super::ttft_opt::DEFAULT_SHORT_FIRST_MAX_WAIT_MS,
+            prefix_evict_app: true,
+            async_prep: true,
             environ: None,
             launcher: None,
             clock: None,
@@ -150,6 +158,9 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     }
     if o.prefill.is_some_and(|p| !(0..=4096).contains(&p)) {
         return bad("Use prefill rows within 0..4096.");
+    }
+    if o.short_first_tokens < 0 || o.short_first_max_wait_ms < 0 {
+        return bad("Use --short-first-tokens >= 0 and --short-first-max-wait-ms >= 0.");
     }
     if !(0..=MAX_CONVERSATION_CACHE_MIB).contains(&o.conversation_cache_mib) {
         return Err(SchedError::value(format!(
@@ -516,6 +527,10 @@ impl BatchedEngineBackend {
                 options.log_prefix_cache,
                 environ.get(super::backend::LOG_PREFIX_CACHE_ENV).map(String::as_str),
             ),
+            short_first_tokens: options.short_first_tokens,
+            short_first_max_wait_ms: options.short_first_max_wait_ms,
+            prefix_evict_app: options.prefix_evict_app,
+            async_prep: options.async_prep,
             event_capacity: plan.event_capacity,
             bounds_think_cap: false,
             counts_stall: true,
@@ -594,6 +609,12 @@ impl BatchedEngineBackend {
         }
         lock(&shared.watch).measure_gaps = true;
         let mut batch = Batch::new(shared.clone(), link.clone());
+        batch.apply_ttft_opt(crate::sched::ttft_opt::TtftOptConfig {
+            short_first_tokens: options.short_first_tokens,
+            short_first_max_wait_ms: options.short_first_max_wait_ms,
+            prefix_evict_app: options.prefix_evict_app,
+            async_prep: options.async_prep,
+        });
         batch.expected_contexts = check.expected_contexts.clone();
         batch.free_contexts = check.free_contexts.clone();
         batch.slot_lru.configure_slots(&check.free_contexts, shared.clock.monotonic());

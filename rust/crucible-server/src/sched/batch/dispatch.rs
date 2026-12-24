@@ -342,7 +342,13 @@ impl Batch {
         let pending = self.pending_prefills();
         let burst_fresh = !ready.is_empty() && ready.iter().all(|id| !self.active[id].stepped);
         let burst_short_rows = self.prefill_rows.filter(|g| *g >= 64).map_or(0, |g| g.min(BURST_SHORT_ROWS));
-        let options = ChooseOptions { burst_fresh, burst_short_rows, ..Default::default() };
+        let options = ChooseOptions {
+            burst_fresh,
+            burst_short_rows,
+            short_first_tokens: self.ttft.short_first_tokens,
+            short_first_max_wait_s: self.ttft.max_wait_s(),
+            ..Default::default()
+        };
         let now = self.mono();
         let nano_tail = self.nano_tail(&ready, &pending);
         // A slow step can exceed the normal decode deadline. The interleaved chunk already gives

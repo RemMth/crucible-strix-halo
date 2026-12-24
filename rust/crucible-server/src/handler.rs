@@ -923,7 +923,39 @@ impl<'s> Handler<'s> {
             request = adapter.prompt_request(request, &self.api_body)?;
         }
         *admitted = service.admit_client(address)?;
-        let (request, prompt_ids, offsets) = service.plan(&request)?;
+        // CPU prep (plan/tokenize/prefix marks) holds no scheduler or engine lock. `--async-prep 1`
+        // runs it on a scoped worker so another connection's prep can overlap this GPU batch.
+        let prep = || -> Res<(Request, Vec<i64>, Vec<i64>, Dict)> {
+            let (request, prompt_ids, offsets) = service.plan(&request)?;
+            let mut prefix_opts = Dict::new();
+            if service.tokenizer.has("cache_prefix_tokens") {
+                let prefix = service.tokenizer.cache_prefix_tokens(&request, &prompt_ids)?;
+                let shared = if service.tokenizer.has("shared_prefix_tokens") {
+                    service.tokenizer.shared_prefix_tokens(&request, &prompt_ids)?
+                } else {
+                    Value::Int(0)
+                };
+                prefix_opts.insert("cache_prefix_tokens".into(), prefix);
+                if shared.truthy() {
+                    prefix_opts.insert("shared_prefix_tokens".into(), shared.clone());
+                }
+                if service.tokenizer.has("prefix_marks") {
+                    let marks = service.tokenizer.prefix_marks(&request, &prompt_ids, &shared)?;
+                    if marks.truthy() {
+                        prefix_opts.insert("prefix_marks".into(), marks);
+                    }
+                }
+            }
+            Ok((request, prompt_ids, offsets, prefix_opts))
+        };
+        let (request, prompt_ids, offsets, prefix_opts) = if service.opt.async_prep {
+            std::thread::scope(|scope| match scope.spawn(prep).join() {
+                Ok(result) => result,
+                Err(_) => Err(Fail::unexpected("RuntimeError", "async request prep")),
+            })
+        } else {
+            prep()
+        }?;
         let mut options = Dict::new();
         if let Some(crid) = self.client_request_id() {
             options.insert("client_request_id".into(), Value::Str(crid));
@@ -938,23 +970,8 @@ impl<'s> Handler<'s> {
             options.insert("image_offsets".into(), ints(&offsets));
         }
         service.phase_options(&request, &mut options);
-        if service.tokenizer.has("cache_prefix_tokens") {
-            let prefix = service.tokenizer.cache_prefix_tokens(&request, &prompt_ids)?;
-            let shared = if service.tokenizer.has("shared_prefix_tokens") {
-                service.tokenizer.shared_prefix_tokens(&request, &prompt_ids)?
-            } else {
-                Value::Int(0)
-            };
-            options.insert("cache_prefix_tokens".into(), prefix);
-            if shared.truthy() {
-                options.insert("shared_prefix_tokens".into(), shared.clone());
-            }
-            if service.tokenizer.has("prefix_marks") {
-                let marks = service.tokenizer.prefix_marks(&request, &prompt_ids, &shared)?;
-                if marks.truthy() {
-                    options.insert("prefix_marks".into(), marks);
-                }
-            }
+        for (key, value) in prefix_opts {
+            options.insert(key, value);
         }
         if !request.cache_breakpoints.is_empty()
             && request.cache_control != "bypass"

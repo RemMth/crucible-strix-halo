@@ -28,6 +28,7 @@ pub mod scheduler;
 pub mod serial;
 pub mod slot_lru;
 pub mod sync;
+pub mod ttft_opt;
 
 #[cfg(test)]
 mod batch_tests;

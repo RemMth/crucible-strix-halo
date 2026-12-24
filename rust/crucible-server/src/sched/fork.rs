@@ -61,7 +61,12 @@ impl Batch {
     /// Take a job from the queue. Its siblings wait beside the queue, so they do not block later requests.
     pub(super) fn accept(&mut self, job: Arc<SchedJob>) {
         self.stamp(&job);
-        self.siblings.extend(job.take_siblings());
+        let siblings = job.take_siblings();
+        for sibling in &siblings {
+            self.index_prefix_job(sibling);
+        }
+        self.siblings.extend(siblings);
+        self.index_prefix_job(&job);
         self.waiting.push_back(job);
     }
 
