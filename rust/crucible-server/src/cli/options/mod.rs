@@ -419,6 +419,30 @@ mod tests {
     }
 
     #[test]
+    fn decode_expert_skip_flags_parse_cleanly() {
+        let p = parser("crucible-server", "0.57.0", 80);
+        let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
+        assert_eq!(d0.int("decode_expert_top_k"), Some(0));
+        assert_eq!(d0.get("decode_expert_min_weight").float(), Some(0.0));
+        assert_eq!(d0.int("decode_expert_min_k"), Some(2));
+        let d1 = Args(
+            p.parse_args(&[
+                "/tmp/ckpt".into(),
+                "--decode-expert-top-k".into(),
+                "7".into(),
+                "--decode-expert-min-weight".into(),
+                "0.25".into(),
+                "--decode-expert-min-k".into(),
+                "2".into(),
+            ])
+            .expect("skip flags"),
+        );
+        assert_eq!(d1.int("decode_expert_top_k"), Some(7));
+        assert_eq!(d1.get("decode_expert_min_weight").float(), Some(0.25));
+        assert_eq!(d1.int("decode_expert_min_k"), Some(2));
+    }
+
+    #[test]
     fn vision_bool_optional_parses_auto_on_off_and_last_wins() {
         let p = parser("crucible-server", "0.50.0", 80);
         let auto = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("auto"));

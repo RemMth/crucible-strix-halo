@@ -61,6 +61,10 @@ struct LoadConfig {
   // Optional external DFlash 2 drafter directory for NemoChonk (CLI --dflash / --dflash-tree).
   std::string dflash_dir;
   bool dflash_tree = false;
+  // SlimWise decode-only routed-expert skip. Defaults keep the native path.
+  int decode_expert_top_k = 0;
+  float decode_expert_min_weight = 0.f;
+  int decode_expert_min_k = 2;
 };
 
 struct EngineInfo {

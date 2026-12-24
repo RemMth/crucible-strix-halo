@@ -3,6 +3,7 @@
 #include "batch_decode.h"
 #include "g64.h"
 #include "sparse_decode.h"
+#include "../decode_expert_skip.h"
 
 namespace crucible::nemochonk::kernels::routed {
 using linear::kExperts;
@@ -108,9 +109,23 @@ __device__ __forceinline__ void W1(ExpertTable table,int id,const int* slots,con
   const int lane=threadIdx.x&31;
   const int slot=slots ? slots[min(lane,valid-1)] : int(blockIdx.y);
   const int input=slot_row ? slot_row[slot] : 0;
+  const int first=linear::ExpertRow<kLatent,kInner,cols>(0);
+  if (unsigned(id)>=kExperts) {
+    if constexpr (Packed) {
+      const int r=__builtin_bitreverse32(unsigned(lane))>>28;
+      const int dst=__shfl(slot,r,32);
+      if (r<valid) y[dst*kInner+first+(lane>>4)]=0;
+    } else {
+#pragma unroll
+      for (int r=0;r<Count;++r) {
+        const int dst=__shfl(slot,r,32);
+        if (!lane && r<valid) y[dst*kInner+first]=0;
+      }
+    }
+    return;
+  }
   const auto w=StreamRsrc(reinterpret_cast<const uint32_t*>(table[id]),kInner*kLatent/2);
   const auto* scales=reinterpret_cast<const uint32_t*>(table[id+kExperts]);
-  const int first=linear::ExpertRow<kLatent,kInner,cols>(0);
   unsigned exps[cols];
 #pragma unroll
   for (int c=0;c<cols;++c) {
@@ -239,12 +254,17 @@ inline hipError_t Launch(ExpertTable table,Scratch scratch,int slots,int rows,co
 template<class Plan>
 inline hipError_t Grouped(const Plan& plan,ExpertTable table,typename Plan::Router batch,float* down,
                           float* mid,float* out,float* mixture,Scratch scratch,bool exact,
-                          Shared shared={}) {
+                          Shared shared={}, DecodeExpertSkipConfig skip={}) {
   if (shared.mid && (exact || plan.rows>kSharedRows)) return hipErrorInvalidValue;
   const int n=plan.Slots();
   Route<<<plan.rows,kExperts>>>(plan,batch,scratch.slot_row,down);
   auto status=hipGetLastError();
   if (status!=hipSuccess) return status;
+  if (skip.Enabled()) {
+    LaunchSkipDecodeExperts(plan,batch.ids,batch.weights,skip);
+    status=hipGetLastError();
+    if (status!=hipSuccess) return status;
+  }
   status=GroupRoutes<false,128>(batch.ids,n,scratch.tiles,scratch.perm,scratch.ordinal,nullptr);
   if (status!=hipSuccess) return status;
   auto w1=exact ? Launch<false,false> : Launch<false,true>;

@@ -70,6 +70,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
       kernels::routed::Route<<<m, kExperts>>>(plan, {a_->indices, a_->weights, a_->routing, next->bias},
                                               scratch.slot_row, a_->down);
       HIP_OK(hipGetLastError());
+      MaybeSkipDecodeExperts(plan);
       const gpu::Projection wo = w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8, a_->update};
       sidecar_.WithProjection(w.out.sidecar, a_->heads, a_->update, m, [&] {
         gpu::ProjectRoutedW1<6>(next->table, a_->indices, scratch, plan.Slots(), a_->down, a_->expert_mid, wo,
@@ -78,6 +79,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
       return;
     }
     gpu::RouteAndPrepare(a_->indices, a_->weights, a_->routing, UniformBiasPtr(*next, m), a_->down, m);
+    MaybeSkipDecodeExperts(m);
     sidecar_.WithProjection(w.out.sidecar, a_->heads, a_->update, m, [&] {
       gpu::ProjectExperts<6, false>({next->table, a_->indices, a_->down, a_->expert_mid, &a_->gpu},
                                     {w.out.q8, a_->update}, a_->heads, m);
@@ -120,6 +122,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     const auto plan=MakeFusedPlan(m,next);
     const auto scratch=RoutedScratch();
     run_scan(gpu::DynamicRouting{plan,{a_->indices,a_->weights,a_->routing,next->bias},scratch.slot_row,a_->down});
+    MaybeSkipDecodeExperts(plan);
     const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
     sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
       gpu::ProjectRoutedW1<6>(next->table,a_->indices,scratch,plan.Slots(),a_->down,a_->expert_mid,wo,a_->heads,m);
@@ -127,6 +130,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     return;
   }
   run_scan(gpu::Routing{{a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m)},a_->down});
+  MaybeSkipDecodeExperts(m);
   sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
     gpu::ProjectExperts<6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                  {w.out.q8,a_->update},a_->heads,m);

@@ -1,5 +1,5 @@
 //! The options of the model: the checkpoint, the engine files, the context, the experts and the weight overlays.
-use super::{strings, to_int, to_path};
+use super::{strings, to_float, to_int, to_path};
 use crate::cli::argparse::{Action, Arg, Kind};
 
 /// The checkpoint, the release checks and the engine files.
@@ -141,6 +141,42 @@ pub(super) fn runtime_actions() -> Vec<Action> {
             default_is_str: false,
             metavar: None,
             help: Some("Enable Ebing & Glavas (arXiv:2612.13386 Eq. 4) per-token MoE alpha_norm (maps to CRUCIBLE_MOE_ALPHA_NORM=1): preserves native top-k denominator Z_k when --moe-top-k overrides active experts.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--decode-expert-top-k".into()],
+            dest: "decode_expert_top_k".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::Int(0),
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("SlimWise decode-only routed expert skip (NemoChonk). 0 (default) keeps the native top_k. When 0 < N < model top_k, decode and MTP verify keep only the top N routed experts; prefill stays at full top_k. Shared experts are always kept.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--decode-expert-min-weight".into()],
+            dest: "decode_expert_min_weight".into(),
+            kind: Kind::Store,
+            convert: Some(to_float),
+            choices: None,
+            default: Arg::Float(0.0),
+            default_is_str: false,
+            metavar: Some("F".into()),
+            help: Some("SlimWise decode-only dynamic expert skip (NemoChonk). 0.0 (default) disables. When > 0, drop routed experts whose weight is below F times the token max weight, keeping at least --decode-expert-min-k experts. Prefill is unchanged.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--decode-expert-min-k".into()],
+            dest: "decode_expert_min_k".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::Int(2),
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Floor on kept routed experts when --decode-expert-min-weight is active (default 2).".into()),
             required: false,
         },
         Action {

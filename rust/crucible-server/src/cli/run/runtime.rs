@@ -276,6 +276,17 @@ pub(super) fn build_engine_options<S: Startup>(
     if let Some(h) = args.str("draft_overlay_sha256") {
         engine_options.extend(["--draft-overlay-sha256".into(), h]);
     }
+    if family.model == FamilyId::NemoChonk {
+        if let Some(k) = args.int("decode_expert_top_k").filter(|v| *v > 0) {
+            engine_options.extend(["--decode-expert-top-k".into(), k.to_string()]);
+        }
+        if let Some(w) = args.get("decode_expert_min_weight").float().filter(|v| *v > 0.0) {
+            engine_options.extend(["--decode-expert-min-weight".into(), w.to_string()]);
+        }
+        if let Some(k) = args.int("decode_expert_min_k").filter(|v| *v != 2) {
+            engine_options.extend(["--decode-expert-min-k".into(), k.to_string()]);
+        }
+    }
     if let Some(mib) = args.int("dsv41_expert_cache") {
         engine_options.extend(["--dsv41-expert-cache".into(), mib.to_string()]);
     }

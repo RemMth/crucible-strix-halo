@@ -272,7 +272,7 @@ inline std::vector<RouteDumpRecord> ReadRouteDump(const std::string& path) {
       throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: truncated expert IDs");
     }
     for (int32_t id : rec.ids) {
-      if (id < 0 || id >= kExperts) {
+      if (id < -1 || id >= kExperts) {
         std::fclose(f);
         throw std::invalid_argument("CRUCIBLE_ROUTE_DUMP: expert ID out of range");
       }

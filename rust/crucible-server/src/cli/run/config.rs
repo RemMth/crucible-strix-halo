@@ -389,6 +389,15 @@ pub(super) fn validate_sidecar_and_path_flags<S: Startup>(
     if args.int("moe_top_k").is_some_and(|v| !(1..=32).contains(&v)) {
         return Err(m.error("--moe-top-k must be an integer in 1..=32"));
     }
+    if args.int("decode_expert_top_k").is_some_and(|v| v < 0) {
+        return Err(m.error("--decode-expert-top-k must be >= 0"));
+    }
+    if args.get("decode_expert_min_weight").float().is_some_and(|v| !v.is_finite() || v < 0.0) {
+        return Err(m.error("--decode-expert-min-weight must be finite and >= 0"));
+    }
+    if args.int("decode_expert_min_k").is_some_and(|v| v < 1) {
+        return Err(m.error("--decode-expert-min-k must be >= 1"));
+    }
     Ok(SidecarFlags { draft_capture, capture_mode, draft_stats, max_gib, min_thinking, max_thinking })
 }
 

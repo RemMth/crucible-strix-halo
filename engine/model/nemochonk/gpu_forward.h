@@ -284,8 +284,14 @@ template<int Cols,bool Packed>
 __global__ void __launch_bounds__(k::linear::kNemoThreads) DynamicW1(
     k::ExpertTable table,const int* ids,const float* down,float* mid,int top_k) {
   const int slot=blockIdx.y, zero=0;
+  const int id=ids[slot];
+  if (unsigned(id)>=unsigned(kExperts)) {
+    const int lane=threadIdx.x&31;
+    if (lane<Cols) mid[slot*kInner+k::linear::ExpertRow<kLatent,kInner,Cols>(lane)]=0;
+    return;
+  }
   k::linear::ExpertRows<k::linear::kCold,kLatent,kInner,false,1,false,Cols,Packed>(
-      table,ids[slot],&zero,down+(slot/top_k)*kLatent,mid+slot*kInner,true);
+      table,id,&zero,down+(slot/top_k)*kLatent,mid+slot*kInner,true);
 }
 
 template<int Cols,bool Packed>

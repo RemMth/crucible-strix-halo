@@ -6,6 +6,7 @@
 #include "dflash2_cpu_forward.h"
 #include "weights.h"
 #include "ops.h"
+#include "decode_expert_skip.h"
 #include "dsa.h"
 #include "gdp.h"
 #include "linear.h"
@@ -428,6 +429,7 @@ class Network final : public Model {
   const NativeOverlayBytes& NativeOverlay() const noexcept { return w_.NativeBytes(); }
 #endif
   bool SupportsPagedKv() const override { return true; }
+  void SetDecodeExpertSkip(DecodeExpertSkipConfig cfg) { decode_skip_ = ValidateDecodeExpertSkip(cfg); }
   static std::string FormatSpillIdentityKey(const trunk::SpillIdentityParts& p) {
     return trunk::FormatSpillIdentityKey(p);
   }
@@ -831,6 +833,13 @@ class Network final : public Model {
       pos += int(part.size());
       ids = ids.subspan(part.size());
     }
+  }
+#else
+  void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
+    prefill_ = true;
+    Target(ids, pos, logits);
+    prefill_ = false;
+    Commit(ids, pos, mtp);
   }
 #endif
   void Save() override {
@@ -1285,7 +1294,7 @@ class Network final : public Model {
         rg::Scratch scratch{a_->gpu.tiles,a_->gpu.perm,a_->gpu.ordinal,a_->indices+slots};
         HIP_OK(rg::Grouped(plan,w.table,{a_->indices,a_->weights,a_->routing+first*kExperts,w.bias},
                            a_->down+first*kLatent,a_->expert_mid,a_->gpu.expert_out,
-                           a_->mixture+first*kLatent,scratch,exact_,shared));
+                           a_->mixture+first*kLatent,scratch,exact_,shared,DecodeSkipLive() ? decode_skip_ : DecodeExpertSkipConfig{}));
         if (dump) {
           const size_t base=dumped_ids.size();
           dumped_ids.resize(base+size_t(plan.Slots()));
@@ -1301,6 +1310,7 @@ class Network final : public Model {
       float* down=a_->down+first*kLatent;
       Ops::Route(a_->indices,a_->weights,a_->routing+first*kExperts,bptr,rows,route);
       HIP_OK(hipGetLastError());
+      if (!panel) MaybeSkipDecodeExperts(rows, k);
       if (dump) {
         const size_t base=dumped_ids.size();
         dumped_ids.resize(base+size_t(rows)*size_t(k));
@@ -1755,6 +1765,7 @@ class Network final : public Model {
                                               scratch.slot_row,a_->down};
               gpu::DecodeAttention<false,gpu::DynamicRouting>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
                   {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,fork_);
+              MaybeSkipDecodeExperts(plan);
               const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
               sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
                 gpu::ProjectRoutedW1<6>(next->table,a_->indices,scratch,plan.Slots(),
@@ -1766,6 +1777,7 @@ class Network final : public Model {
           const gpu::Routing route{{a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m,Draft)},a_->down};
           gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
               {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,Draft ? draft_fork_ : fork_);
+          MaybeSkipDecodeExperts(m);
           sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
             gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
                                                      {w.out.q8,a_->update},a_->heads,m);
@@ -1781,7 +1793,11 @@ class Network final : public Model {
         kernels::routed::Route<<<m,kExperts>>>(plan,{a_->indices,a_->weights,a_->routing,next->bias},
                                                RoutedScratch().slot_row,a_->down);
         HIP_OK(hipGetLastError());
-      } else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m,draft),a_->down,m);
+        MaybeSkipDecodeExperts(plan);
+      } else {
+        gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m,draft),a_->down,m);
+        MaybeSkipDecodeExperts(m);
+      }
     } else
 #endif
     {
@@ -1929,6 +1945,25 @@ class Network final : public Model {
     Mx(a_->update,a_->mid,w.w2,m);
 #endif
   }
+  bool DecodeSkipLive() const noexcept { return decode_skip_.Enabled() && !prefill_; }
+  void MaybeSkipDecodeExperts(int rows, int stride = kTop) {
+    if (!DecodeSkipLive()) return;
+#ifdef __HIPCC__
+    LaunchSkipDecodeExperts(a_->indices, a_->weights, rows, stride, decode_skip_);
+#else
+    SkipDecodeExpertRowsHost(a_->indices, a_->weights, rows, stride, decode_skip_);
+#endif
+  }
+  template <class Plan>
+  void MaybeSkipDecodeExperts(const Plan& plan) {
+    if (!DecodeSkipLive()) return;
+#ifdef __HIPCC__
+    LaunchSkipDecodeExperts(plan, a_->indices, a_->weights, decode_skip_);
+#else
+    for (int r = 0; r < plan.rows; ++r)
+      SkipDecodeExpertRow(a_->indices + plan.Offset(r), a_->weights + plan.Offset(r), plan.Width(r), decode_skip_);
+#endif
+  }
   void Mixture(const ExpertWeights& w, int m, bool draft, [[maybe_unused]] bool shortcut_panel=false
 #ifdef __HIPCC__
                , bool input_panel = false, kernels::native_wide::BufFormat* out_fmt = nullptr
@@ -1954,6 +1989,7 @@ class Network final : public Model {
       const float* bptr=UniformBiasPtr(w,m,draft);
       if (exact_) Ops::Route(a_->indices,a_->weights,a_->routing,bptr,m);
       else gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,bptr,a_->down,m);
+      MaybeSkipDecodeExperts(m);
       if (!draft && RouteDumpActive()) DumpGpuIndices(w.moe_index,m,false);
       gpu::Experts(&a_->gpu,table,a_->indices,a_->down,a_->expert_mid,a_->gpu.expert_out,m,exact_,prefill_,pass_!=nullptr);
       if (exact_) {
@@ -1970,6 +2006,7 @@ class Network final : public Model {
       const int k=route.top_k;
       const float* bptr=(!draft && route.bias && alt_bias) ? alt_bias : w.bias;
       Ops::Route(a_->indices,a_->weights,a_->routing+i*kExperts,bptr,1,route);
+      MaybeSkipDecodeExperts(1, k);
       if (dump) dumped_ids.insert(dumped_ids.end(),a_->indices,a_->indices+k);
       Experts(a_->expert_mid,a_->down+i*kLatent,table,table+kExperts,a_->indices,k,kInner,kLatent,true);
       Ops::Activate(a_->expert_mid,k*kInner,true);
@@ -2228,7 +2265,9 @@ class Network final : public Model {
 #else
   CpuUnifiedKvSlab kv_slab_;
   Buffer scratch_;
+  bool prefill_ = false;
 #endif
+  DecodeExpertSkipConfig decode_skip_{};
   std::span<const int> override_rows_;
   std::span<const float> override_embeds_;
   int cap_, logit_rows_ = 0;

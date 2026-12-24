@@ -648,6 +648,7 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
     }
     const float* bptr = UniformBiasPtr(w, m, false);
     gpu::RouteAndPrepare(a_->indices, a_->weights, a_->routing, bptr, a_->down, m);
+    MaybeSkipDecodeExperts(m);
     if (RouteDumpActive()) DumpGpuIndices(w.moe_index, m, false);
     if (fast_bf16_experts) {
       HIP_OK(kernels::native_experts::PrefillExpertsAndMixPanel(

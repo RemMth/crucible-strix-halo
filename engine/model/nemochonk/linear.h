@@ -126,7 +126,10 @@ inline void cpu_experts(float* y, const float* x, const uint8_t* const* w,
   linear_detail::check_shape(count, n, k, true);
   for (size_t r = 0; r < size_t(count); ++r) {
     const int e = ids[r];
-    if (e < 0 || e >= 512) throw std::out_of_range("Invalid NemoChonk expert ID");
+    if (e < 0 || e >= 512) {
+      std::fill(y + r * n, y + (r + 1) * n, 0.f);
+      continue;
+    }
     const auto* packed = w[e];
     const auto* scale = scales[e];
     linear_detail::project(y + r * n, broadcast ? x : x + r * k, n, k, true, [=](size_t i) {

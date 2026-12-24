@@ -538,6 +538,7 @@ engine/model/nemochonk/dflash2_kernels.hip	engine/model/nemochonk/dflash2_kernel
 engine/model/nemochonk/loader.h	engine/model/nemochonk/loader.h	model/nemochonk	Bounded safetensors reader and parameter validation.	Tests: tests/nemochonk/.
 engine/model/nemochonk/weights.h	engine/model/nemochonk/weights.h	model/nemochonk	Weight storage, expert pointer tables and admission.	Tests: tests/nemochonk/.
 engine/model/nemochonk/ops.h	engine/model/nemochonk/ops.h	model/nemochonk	Wide residual, normalization, router and activation operations.	Tests: tests/nemochonk/.
+engine/model/nemochonk/decode_expert_skip.h	engine/model/nemochonk/decode_expert_skip.h	model/nemochonk	Opt-in SlimWise decode-only routed expert skip with sentinel IDs and weight renormalization.	Tests: tests/nemochonk/.
 engine/model/nemochonk/model.h	engine/model/nemochonk/model.h	model/nemochonk	Forward and speculative state interface.	Tests: tests/nemochonk/.
 engine/model/nemochonk/forward.h	engine/model/nemochonk/forward.h	model/nemochonk	Shared text and MTP forward schedule.	Tests: tests/nemochonk/.
 engine/model/nemochonk/native_prefill_forward.h	engine/model/nemochonk/native_prefill_forward.h	model/nemochonk	Opt-in native BF16 Huffman and MXFP8 TileProduct prefill schedule and stream overlap.	Tests: tests/nemochonk/test_native_prefill.hip.

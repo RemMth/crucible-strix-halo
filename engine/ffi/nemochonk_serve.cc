@@ -14,6 +14,7 @@
 #include "../serve/serve_limits.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <set>
 #include <utility>
@@ -99,6 +100,16 @@ Settings ParseArgs(const ServeConfig& config) {
     } else if (flag == "--dflash") {
       if (value.empty()) throw std::runtime_error("--dflash cannot be empty");
       load.dflash_dir = value;
+    } else if (flag == "--decode-expert-top-k") {
+      load.decode_expert_top_k = ServeNumber<int>(value);
+      if (load.decode_expert_top_k < 0) throw std::runtime_error("--decode-expert-top-k must be >= 0");
+    } else if (flag == "--decode-expert-min-weight") {
+      load.decode_expert_min_weight = ServeNumber<float>(value);
+      if (!std::isfinite(load.decode_expert_min_weight) || load.decode_expert_min_weight < 0.f)
+        throw std::runtime_error("--decode-expert-min-weight must be finite and >= 0");
+    } else if (flag == "--decode-expert-min-k") {
+      load.decode_expert_min_k = ServeNumber<int>(value);
+      if (load.decode_expert_min_k < 1) throw std::runtime_error("--decode-expert-min-k must be >= 1");
     } else if (flag == "--state-dir") {
       if (value.empty()) throw std::runtime_error("--state-dir cannot be empty");
       session.state_dir = value;

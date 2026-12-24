@@ -2368,6 +2368,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
           return LoadTekkenConstraintVocab(ckpt + "/tekken.json", kVocab, kEos, {kToolCalls, kArgs});
         })),
         network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256) {
+    network_.SetDecodeExpertSkip({cfg.decode_expert_top_k, cfg.decode_expert_min_weight, cfg.decode_expert_min_k});
     if (!cfg.dflash_dir.empty()) {
       if (!cfg.draft_overlay.empty())
         throw ffi::Failure(CRUCIBLE_E_CONFIG,"NemoChonk: --dflash cannot be combined with --draft-overlay");
