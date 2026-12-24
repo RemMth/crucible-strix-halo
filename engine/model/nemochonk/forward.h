@@ -1292,9 +1292,16 @@ class Network final : public Model {
         const auto plan=MakeRoutedPlan(m-first,capacity,[&](int r){return RouteAt(first+r);},alt_bias);
         // FP32 decode leaves the second half of indices free for the input row map.
         rg::Scratch scratch{a_->gpu.tiles,a_->gpu.perm,a_->gpu.ordinal,a_->indices+slots};
+        const bool skip=DecodeSkipLive();
+        if (skip) {
+          rg::Route<<<plan.rows,kExperts>>>(plan,{a_->indices,a_->weights,a_->routing+first*kExperts,w.bias},
+                                           scratch.slot_row,a_->down+first*kLatent);
+          HIP_OK(hipGetLastError());
+          MaybeSkipDecodeExperts(plan);
+        }
         HIP_OK(rg::Grouped(plan,w.table,{a_->indices,a_->weights,a_->routing+first*kExperts,w.bias},
                            a_->down+first*kLatent,a_->expert_mid,a_->gpu.expert_out,
-                           a_->mixture+first*kLatent,scratch,exact_,shared,DecodeSkipLive() ? decode_skip_ : DecodeExpertSkipConfig{}));
+                           a_->mixture+first*kLatent,scratch,exact_,shared,skip));
         if (dump) {
           const size_t base=dumped_ids.size();
           dumped_ids.resize(base+size_t(plan.Slots()));

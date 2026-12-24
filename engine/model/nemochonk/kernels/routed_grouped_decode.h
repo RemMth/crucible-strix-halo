@@ -3,7 +3,6 @@
 #include "batch_decode.h"
 #include "g64.h"
 #include "sparse_decode.h"
-#include "../decode_expert_skip.h"
 
 namespace crucible::nemochonk::kernels::routed {
 using linear::kExperts;
@@ -254,14 +253,12 @@ inline hipError_t Launch(ExpertTable table,Scratch scratch,int slots,int rows,co
 template<class Plan>
 inline hipError_t Grouped(const Plan& plan,ExpertTable table,typename Plan::Router batch,float* down,
                           float* mid,float* out,float* mixture,Scratch scratch,bool exact,
-                          Shared shared={}, DecodeExpertSkipConfig skip={}) {
+                          Shared shared={}, bool routed=false) {
   if (shared.mid && (exact || plan.rows>kSharedRows)) return hipErrorInvalidValue;
   const int n=plan.Slots();
-  Route<<<plan.rows,kExperts>>>(plan,batch,scratch.slot_row,down);
-  auto status=hipGetLastError();
-  if (status!=hipSuccess) return status;
-  if (skip.Enabled()) {
-    LaunchSkipDecodeExperts(plan,batch.ids,batch.weights,skip);
+  hipError_t status=hipSuccess;
+  if (!routed) {
+    Route<<<plan.rows,kExperts>>>(plan,batch,scratch.slot_row,down);
     status=hipGetLastError();
     if (status!=hipSuccess) return status;
   }

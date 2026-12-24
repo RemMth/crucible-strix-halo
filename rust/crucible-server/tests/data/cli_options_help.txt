@@ -1,6 +1,7 @@
 usage: crucible [-h] [--version] [--update-check] [--no-update-check] [--engine ENGINE]
                 [--hy4-engram HY4_ENGRAM] [--hy4-view {k8-compact,k6-compact}] [--ctx CTX]
                 [--kv-cache-dtype {fp16,q8,q8-q4_1}] [--moe-top-k N] [--moe-alpha-norm]
+                [--decode-expert-top-k N] [--decode-expert-min-weight F] [--decode-expert-min-k N]
                 [--dsv41-expert-cache MIB] [--dsv41-expert-store DIR] [--dsv41-expert-trace]
                 [--model-id MODEL_ID] [--model-name MODEL_NAME] [--host ADDRESS]
                 [--api-key-file PATH] [--port PORT]
@@ -35,8 +36,7 @@ usage: crucible [-h] [--version] [--update-check] [--no-update-check] [--engine 
                 [--draft-blocks FILE] [--dflash DIR] [--dflash-tree] [--lora DIR] [--ablate PATH]
                 [--ablate-mode request|all] [--trunk DIR] [--draft-overlay PATH]
                 [--draft-overlay-sha256 HEX] [--draft-stats] [--default-thinking {on,off}]
-                [--systemd] [--watchdog-stall-seconds 10..600] [--pd-config FILE]
-                checkpoint
+                [--systemd] [--watchdog-stall-seconds 10..600] [--pd-config FILE] checkpoint
 
 Temporary local Crucible server (default 127.0.0.1:8790)
 
@@ -74,6 +74,19 @@ options:
   --moe-alpha-norm      Enable Ebing & Glavas (arXiv:2612.13386 Eq. 4) per-token MoE alpha_norm
                         (maps to CRUCIBLE_MOE_ALPHA_NORM=1): preserves native top-k denominator
                         Z_k when --moe-top-k overrides active experts.
+  --decode-expert-top-k N
+                        SlimWise decode-only routed expert skip (NemoChonk). 0 (default) keeps the
+                        native top_k. When 0 < N < model top_k, decode and MTP verify keep only
+                        the top N routed experts; prefill stays at full top_k. Shared experts are
+                        always kept.
+  --decode-expert-min-weight F
+                        SlimWise decode-only dynamic expert skip (NemoChonk). 0.0 (default)
+                        disables. When > 0, drop routed experts whose weight is below F times the
+                        token max weight, keeping at least --decode-expert-min-k experts. Prefill
+                        is unchanged.
+  --decode-expert-min-k N
+                        Floor on kept routed experts when --decode-expert-min-weight is active
+                        (default 2).
   --dsv41-expert-cache MIB
                         DeepSeek-V4.1-Flash runtime routed-expert streaming cache in MiB (omitted
                         or 0: all experts resident; minimum 512). Routed experts stay in an NVMe

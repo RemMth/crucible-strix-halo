@@ -1,4 +1,5 @@
 #include "../../engine/ffi/nemochonk_backend.h"
+#include "../../engine/model/nemochonk/decode_expert_skip.h"
 #include "../../engine/model/nemochonk/trunk_pack.h"
 #include "../spill_test_helpers.h"
 
@@ -25,6 +26,7 @@ struct Fake : Model {
   Fake(const std::string& root, int, bool = false, const std::string& = {}, const std::string& = {}) {
     if (root.empty()) throw std::runtime_error("bad checkpoint");
   }
+  void SetDecodeExpertSkip(DecodeExpertSkipConfig) {}
   int LogitRows() const { return 0; }
   uint32_t state = 0, saved = 0;
   int end = 0, rollbacks = 0, limit = 0, committed = 0, waits = 0;
