@@ -4,6 +4,7 @@
 #include "plugin_batch_serve.h"
 #include "../layers/numerics.h"
 #include "../model/nemochonk/schema.h"
+#include "../model/nemochonk/kernels/sparse_prefill.h"
 #include "../model/nemochonk/tree.h"
 #include "../model/nemochonk/vision_cache.h"
 #include "../runtime/prefill_checkpoints.h"
@@ -14,6 +15,7 @@
 #include "../serve/serve_limits.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <utility>
@@ -33,6 +35,7 @@ struct Settings {
 Settings ParseArgs(const ServeConfig& config) {
   if (config.checkpoint.empty()) throw std::runtime_error("checkpoint path is empty");
   Settings settings;
+  nemochonk::SparsePrefill() = {};
   auto& load = settings.load;
   auto& session = settings.session;
   load.checkpoint = config.checkpoint;
@@ -117,6 +120,25 @@ Settings ParseArgs(const ServeConfig& config) {
     } else if (flag == "--short-streams" || flag == "--short-ctx" ||
                flag == "--slot-checkpoints") {
       if (ServeNumber<int>(value) != 0) throw std::runtime_error("NemoChonk supports only " + flag + " 0");
+    } else if (flag == "--sparse-prefill-min-ctx") {
+      const int min_ctx = ServeNumber<int>(value);
+      if (min_ctx < 0 || min_ctx > kContextLimit)
+        throw std::runtime_error("--sparse-prefill-min-ctx must be in [0,1048576]");
+      nemochonk::SparsePrefill().min_ctx = min_ctx;
+    } else if (flag == "--sparse-prefill-keep-ratio") {
+      char* end = nullptr;
+      const float ratio = std::strtof(value.c_str(), &end);
+      if (!end || end == value.c_str() || *end || !(ratio > 0.0f) || ratio > 1.0f)
+        throw std::runtime_error("--sparse-prefill-keep-ratio must be in (0,1]");
+      nemochonk::SparsePrefill().keep_ratio = ratio;
+    } else if (flag == "--sparse-prefill-sink-blocks") {
+      const int sink = ServeNumber<int>(value);
+      if (sink < 0 || sink > 1024) throw std::runtime_error("--sparse-prefill-sink-blocks must be in [0,1024]");
+      nemochonk::SparsePrefill().sink_blocks = sink;
+    } else if (flag == "--sparse-prefill-local-blocks") {
+      const int local = ServeNumber<int>(value);
+      if (local < 0 || local > 4096) throw std::runtime_error("--sparse-prefill-local-blocks must be in [0,4096]");
+      nemochonk::SparsePrefill().local_blocks = local;
     } else {
       throw std::runtime_error("unsupported serve flag: " + flag);
     }

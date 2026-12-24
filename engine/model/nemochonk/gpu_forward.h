@@ -4,6 +4,7 @@
 #include "ops.h"
 #include "kernels/dsa.h"
 #include "kernels/native_attend.h"
+#include "kernels/sparse_prefill.h"
 #include "kernels/batch_decode.h"
 #include "kernels/sparse_decode.h"
 #include "kernels/sparse_prompt.h"
@@ -807,6 +808,7 @@ class Cache {
     if (draft) PackDraft<<<m, 256>>>(key, value, static_cast<k::DsaDraftRow*>(kv_), dev_page_ids_, pos, dev_kv_segs_);
     else HIP_OK(k::launch_dsa_pack_kv(key, value, static_cast<k::DsaKvRow*>(kv_), m, nullptr, dev_page_ids_, pos, dev_kv_segs_));
     const int context = pos + m, count = std::min(context, k::kDsaTopK);
+    k::sparse_prefill::BeginPass(context, draft, exact, prefill);
     const int shift = draft ? 1 : 0;
     if (context <= k::kDsaTopK)
       k::dsa_detail::pack_index<><<<m, 160>>>(nullptr, ik, nullptr, nullptr, pages_, pos, dev_page_ids_, shift, dev_idx_segs_);
@@ -845,7 +847,7 @@ class Cache {
         k::DsaBatch score_batch{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
         auto* packed = reinterpret_cast<IndexPanelF16*>(a->scores);
         int* selected_ids = nullptr;
-        HIP_OK(k::launch_dsa_panel_select_f16(a->queries + r, pages_, score_batch, count, packed, !packed_keys,
+        HIP_OK(k::sparse_prefill::launch_panel_select_f16(a->queries + r, pages_, score_batch, count, packed, !packed_keys,
                                               scratch, kScratchBytes, &selected_ids, nullptr, kStreamWin,
                                               retained_f16));
         packed_keys = true;
@@ -886,14 +888,14 @@ class Cache {
           constexpr size_t window = k::dsa_panel_scratch_panels(kNemoContext, kChunk, kStreamWin);
           static_assert(window <= panels && window * sizeof(IndexPanelF16) <= sizeof(a->scores));
           auto* packed = reinterpret_cast<IndexPanelF16*>(scratch);
-          HIP_OK(k::launch_dsa_panel_scores_f16(a->queries + r, pages_, a->scores, batch, packed,
+          HIP_OK(k::sparse_prefill::launch_panel_scores_f16(a->queries + r, pages_, a->scores, batch, packed,
                                                 !packed_keys, nullptr, window_panel ? kStreamWin : 0,
                                                 window_panel ? retained_f16 : nullptr));
           packed_keys = true;
           HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
         } else {
           if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, a->scores, batch, nullptr)));
-          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, a->scores, batch, nullptr)));
+          else HIP_OK(k::sparse_prefill::launch_index_scores(a->queries + r, pages_, a->scores, batch, nullptr));
           const bool scratch_free = (wide || (!packed_keys && scratch != nullptr));
           void* mwg_scratch = !panel ? static_cast<void*>(a->retained) : (scratch_free ? scratch : nullptr);
           const size_t mwg_bytes = !panel ? sizeof(a->retained) : (scratch_free ? kScratchBytes : 0);
@@ -913,6 +915,7 @@ class Cache {
       } else attend.template operator()<true, k::DsaKvRow>();
       r += batch.queries;
     }
+    k::sparse_prefill::EndPass();
   }
   // Native prefill attention path (Arm 3): compact prefill partials (D), direct BF16 K=4096
   // MX-prepared panel merge (F), larger launches up to 1024 queries (E), and optional pow2 Q scale (H).
@@ -922,6 +925,7 @@ class Cache {
                     uint16_t* panel_out, int pos, int m, uint16_t* scratch, int max_queries = 256) {
     HIP_OK(k::launch_dsa_pack_kv(key, value, static_cast<k::DsaKvRow*>(kv_), m, nullptr, dev_page_ids_, pos, dev_kv_segs_));
     const int context = pos + m, count = std::min(context, k::kDsaTopK);
+    k::sparse_prefill::BeginPass(context, false, false, true);
     if (context <= k::kDsaTopK) {
       k::dsa_detail::pack_index<><<<m, 160>>>(nullptr, ik, nullptr, nullptr, pages_, pos, dev_page_ids_, 0, dev_idx_segs_);
     } else {
@@ -949,7 +953,7 @@ class Cache {
         const int q_batch = std::min(kStreamBatch, m - r);
         k::DsaBatch sb{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
         int* selected_ids = nullptr;
-        HIP_OK(k::launch_dsa_panel_select_f16(a->queries + r, pages_, sb, count,
+        HIP_OK(k::sparse_prefill::launch_panel_select_f16(a->queries + r, pages_, sb, count,
                                               reinterpret_cast<IndexPanelF16*>(a->scores), !packed_keys,
                                               scratch, kScratchBytes, &selected_ids, nullptr, kStreamWin, retained_f16));
         packed_keys = true;
@@ -986,13 +990,13 @@ class Cache {
         ConsecutiveIds<<<dim3((count + 255) / 256, batch.queries), 256>>>(ids_buf, count);
       } else if (tiled && (context <= kPanelLimit || scratch != nullptr)) {
         const bool window_panel = context > kPanelLimit;
-        HIP_OK(k::launch_dsa_panel_scores_f16(a->queries + r, pages_, scores_buf, batch,
+        HIP_OK(k::sparse_prefill::launch_panel_scores_f16(a->queries + r, pages_, scores_buf, batch,
                                               reinterpret_cast<IndexPanelF16*>(scratch), !packed_keys, nullptr,
                                               window_panel ? kStreamWin : 0, window_panel ? retained_f16 : nullptr));
         packed_keys = true;
         HIP_OK(k::launch_dsa_select(scores_buf, ids_buf, batch, count, nullptr));
       } else {
-        HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, scores_buf, batch, nullptr)));
+        HIP_OK(k::sparse_prefill::launch_index_scores(a->queries + r, pages_, scores_buf, batch, nullptr));
         const bool scratch_free = (!packed_keys && scratch != nullptr);
         HIP_OK(k::launch_dsa_select_fast(scores_buf, ids_buf, batch, batch.queries, count,
                                          scratch_free ? scratch : nullptr, scratch_free ? kScratchBytes : 0, nullptr));
@@ -1016,6 +1020,7 @@ class Cache {
       }
       r += batch.queries;
     }
+    k::sparse_prefill::EndPass();
   }
  private:
   k::DsaKvRow* HostTarget(int32_t phys, size_t slot) const {

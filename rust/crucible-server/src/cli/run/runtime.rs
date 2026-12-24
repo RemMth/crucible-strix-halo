@@ -292,6 +292,29 @@ pub(super) fn build_engine_options<S: Startup>(
         engine_options.extend(["--mtp-prefix".into(), mode.mtp_window.to_string()]);
     }
     engine_options.extend(family.hy4_engine_options.iter().cloned());
+    let min_ctx = args.int("sparse_prefill_min_ctx").unwrap_or(0);
+    if min_ctx < 0 {
+        return Err(m.error("--sparse-prefill-min-ctx must be >= 0"));
+    }
+    if min_ctx > 0 {
+        let keep = match args.get("sparse_prefill_keep_ratio") {
+            Arg::Float(v) => *v,
+            Arg::Int(v) => *v as f64,
+            _ => 0.25,
+        };
+        if !(keep > 0.0 && keep <= 1.0) {
+            return Err(m.error("--sparse-prefill-keep-ratio must be in (0,1]"));
+        }
+        let sink = args.int("sparse_prefill_sink_blocks").unwrap_or(4);
+        let local = args.int("sparse_prefill_local_blocks").unwrap_or(16);
+        if sink < 0 || local < 0 {
+            return Err(m.error("--sparse-prefill-sink-blocks and --sparse-prefill-local-blocks must be >= 0"));
+        }
+        engine_options.extend(["--sparse-prefill-min-ctx".into(), min_ctx.to_string()]);
+        engine_options.extend(["--sparse-prefill-keep-ratio".into(), keep.to_string()]);
+        engine_options.extend(["--sparse-prefill-sink-blocks".into(), sink.to_string()]);
+        engine_options.extend(["--sparse-prefill-local-blocks".into(), local.to_string()]);
+    }
     Ok(engine_options)
 }
 
