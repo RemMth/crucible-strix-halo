@@ -28,7 +28,7 @@ pub(in crate::cli) fn validate_family_flags(family: FamilyId, args: &Args) -> Re
     let decode_skip = args.int("decode_expert_top_k").unwrap_or(0) > 0
         || args.get("decode_expert_min_weight").float().unwrap_or(0.0) > 0.0
         || args.int("decode_expert_min_k").is_some_and(|v| v != 2);
-    if decode_skip && family != FamilyId::NemoChonk {
+    if decode_skip && !caps.supports_decode_expert_skip {
         return Err("--decode-expert-top-k, --decode-expert-min-weight and --decode-expert-min-k are only supported for NemoChonk checkpoints".into());
     }
     if (args.int("moe_top_k").is_some() || args.flag("moe_alpha_norm")) && !caps.supports_startup_moe_override {

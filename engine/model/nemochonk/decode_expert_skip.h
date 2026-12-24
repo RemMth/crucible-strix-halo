@@ -99,5 +99,31 @@ inline void LaunchSkipDecodeExperts(const Plan& plan, int* ids, float* weights, 
 }
 #endif
 
+inline bool DecodeSkipLive(DecodeExpertSkipConfig cfg, bool prefill) noexcept {
+  return cfg.Enabled() && !prefill;
+}
+
+inline void ApplyDecodeExpertSkip(int* ids, float* weights, int rows, int stride,
+                                  DecodeExpertSkipConfig cfg, bool prefill) {
+  if (!DecodeSkipLive(cfg, prefill)) return;
+#ifdef __HIPCC__
+  LaunchSkipDecodeExperts(ids, weights, rows, stride, cfg);
+#else
+  SkipDecodeExpertRowsHost(ids, weights, rows, stride, cfg);
+#endif
+}
+
+template <class Plan>
+inline void ApplyDecodeExpertSkip(const Plan& plan, int* ids, float* weights,
+                                  DecodeExpertSkipConfig cfg, bool prefill) {
+  if (!DecodeSkipLive(cfg, prefill)) return;
+#ifdef __HIPCC__
+  LaunchSkipDecodeExperts(plan, ids, weights, cfg);
+#else
+  for (int r = 0; r < plan.rows; ++r)
+    SkipDecodeExpertRow(ids + plan.Offset(r), weights + plan.Offset(r), plan.Width(r), cfg);
+#endif
+}
+
 }  // namespace crucible::nemochonk
 #undef NEMO_SKIP_HD

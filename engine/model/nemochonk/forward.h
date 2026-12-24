@@ -836,10 +836,7 @@ class Network final : public Model {
   }
 #else
   void Prefill(std::span<const int> ids, int pos, int logits, bool mtp) override {
-    prefill_ = true;
-    Target(ids, pos, logits);
-    prefill_ = false;
-    Commit(ids, pos, mtp);
+    prefill_ = true; Target(ids, pos, logits); prefill_ = false; Commit(ids, pos, mtp);
   }
 #endif
   void Save() override {
@@ -1293,20 +1290,9 @@ class Network final : public Model {
         // FP32 decode leaves the second half of indices free for the input row map.
         rg::Scratch scratch{a_->gpu.tiles,a_->gpu.perm,a_->gpu.ordinal,a_->indices+slots};
         const bool skip=DecodeSkipLive();
-        if (skip) {
-          rg::Route<<<plan.rows,kExperts>>>(plan,{a_->indices,a_->weights,a_->routing+first*kExperts,w.bias},
-                                           scratch.slot_row,a_->down+first*kLatent);
-          HIP_OK(hipGetLastError());
-          MaybeSkipDecodeExperts(plan);
-        }
-        HIP_OK(rg::Grouped(plan,w.table,{a_->indices,a_->weights,a_->routing+first*kExperts,w.bias},
-                           a_->down+first*kLatent,a_->expert_mid,a_->gpu.expert_out,
-                           a_->mixture+first*kLatent,scratch,exact_,shared,skip));
-        if (dump) {
-          const size_t base=dumped_ids.size();
-          dumped_ids.resize(base+size_t(plan.Slots()));
-          Buffer::Fetch(dumped_ids.data()+base,a_->indices,size_t(plan.Slots())*sizeof(int32_t));
-        }
+        if (skip) { rg::Route<<<plan.rows,kExperts>>>(plan,{a_->indices,a_->weights,a_->routing+first*kExperts,w.bias},scratch.slot_row,a_->down+first*kLatent); HIP_OK(hipGetLastError()); MaybeSkipDecodeExperts(plan); }
+        HIP_OK(rg::Grouped(plan,w.table,{a_->indices,a_->weights,a_->routing+first*kExperts,w.bias},a_->down+first*kLatent,a_->expert_mid,a_->gpu.expert_out,a_->mixture+first*kLatent,scratch,exact_,shared,skip));
+        if (dump) { const size_t base=dumped_ids.size(); dumped_ids.resize(base+size_t(plan.Slots())); Buffer::Fetch(dumped_ids.data()+base,a_->indices,size_t(plan.Slots())*sizeof(int32_t)); }
         first+=plan.rows;
         continue;
       }
@@ -1318,11 +1304,7 @@ class Network final : public Model {
       Ops::Route(a_->indices,a_->weights,a_->routing+first*kExperts,bptr,rows,route);
       HIP_OK(hipGetLastError());
       if (!panel) MaybeSkipDecodeExperts(rows, k);
-      if (dump) {
-        const size_t base=dumped_ids.size();
-        dumped_ids.resize(base+size_t(rows)*size_t(k));
-        Buffer::Fetch(dumped_ids.data()+base,a_->indices,size_t(rows)*size_t(k)*sizeof(int32_t));
-      }
+      if (dump) { const size_t base=dumped_ids.size(); dumped_ids.resize(base+size_t(rows)*size_t(k)); Buffer::Fetch(dumped_ids.data()+base,a_->indices,size_t(rows)*size_t(k)*sizeof(int32_t)); }
       HIP_OK(kernels::PrepareInput(down,down,rows*kLatent,true,nullptr));
       auto* out=a_->gpu.expert_out;
       if (panel) gpu::PanelExperts(&a_->gpu,w.table,a_->indices,down,a_->expert_mid,out,rows*k,k);
@@ -1768,27 +1750,18 @@ class Network final : public Model {
             if (routed) {
               const auto plan=MakeFusedPlan(m,next);
               const auto scratch=RoutedScratch();
-              const gpu::DynamicRouting route{plan,{a_->indices,a_->weights,a_->routing,next->bias},
-                                              scratch.slot_row,a_->down};
-              gpu::DecodeAttention<false,gpu::DynamicRouting>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
-                  {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,fork_);
+              const gpu::DynamicRouting route{plan,{a_->indices,a_->weights,a_->routing,next->bias},scratch.slot_row,a_->down};
+              gpu::DecodeAttention<false,gpu::DynamicRouting>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,{nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,fork_);
               MaybeSkipDecodeExperts(plan);
               const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
-              sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
-                gpu::ProjectRoutedW1<6>(next->table,a_->indices,scratch,plan.Slots(),
-                                        a_->down,a_->expert_mid,wo,a_->heads,m);
-              });
+              sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] { gpu::ProjectRoutedW1<6>(next->table,a_->indices,scratch,plan.Slots(),a_->down,a_->expert_mid,wo,a_->heads,m); });
               return;
             }
           }
           const gpu::Routing route{{a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m,Draft)},a_->down};
-          gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,
-              {nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,Draft ? draft_fork_ : fork_);
+          gpu::DecodeAttention<Draft>(&a_->gpu.attention,cache,a_->q,a_->k,a_->v,{nullptr,a_->ik,w.k_norm,w.k_bias,128,false},a_->heads,m,context,route,Draft ? draft_fork_ : fork_);
           MaybeSkipDecodeExperts(m);
-          sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] {
-            gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},
-                                                     {w.out.q8,a_->update},a_->heads,m);
-          });
+          sidecar_.WithProjection(w.out.sidecar,a_->heads,a_->update,m,[&] { gpu::ProjectExperts<Draft ? 4 : 6,false>({next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu},{w.out.q8,a_->update},a_->heads,m); });
         };
         if (draft) attend.template operator()<true>();
         else attend.template operator()<false>();
@@ -1797,14 +1770,9 @@ class Network final : public Model {
       Norm(a_->ik,a_->ik,w.k_norm,m,128,w.k_bias);
       if (routed) {
         const auto plan=MakeFusedPlan(m,next);
-        kernels::routed::Route<<<m,kExperts>>>(plan,{a_->indices,a_->weights,a_->routing,next->bias},
-                                               RoutedScratch().slot_row,a_->down);
-        HIP_OK(hipGetLastError());
-        MaybeSkipDecodeExperts(plan);
-      } else {
-        gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m,draft),a_->down,m);
-        MaybeSkipDecodeExperts(m);
-      }
+        kernels::routed::Route<<<m,kExperts>>>(plan,{a_->indices,a_->weights,a_->routing,next->bias},RoutedScratch().slot_row,a_->down);
+        HIP_OK(hipGetLastError()); MaybeSkipDecodeExperts(plan);
+      } else { gpu::RouteAndPrepare(a_->indices,a_->weights,a_->routing,UniformBiasPtr(*next,m,draft),a_->down,m); MaybeSkipDecodeExperts(m); }
     } else
 #endif
     {
@@ -1952,25 +1920,9 @@ class Network final : public Model {
     Mx(a_->update,a_->mid,w.w2,m);
 #endif
   }
-  bool DecodeSkipLive() const noexcept { return decode_skip_.Enabled() && !prefill_; }
-  void MaybeSkipDecodeExperts(int rows, int stride = kTop) {
-    if (!DecodeSkipLive()) return;
-#ifdef __HIPCC__
-    LaunchSkipDecodeExperts(a_->indices, a_->weights, rows, stride, decode_skip_);
-#else
-    SkipDecodeExpertRowsHost(a_->indices, a_->weights, rows, stride, decode_skip_);
-#endif
-  }
-  template <class Plan>
-  void MaybeSkipDecodeExperts(const Plan& plan) {
-    if (!DecodeSkipLive()) return;
-#ifdef __HIPCC__
-    LaunchSkipDecodeExperts(plan, a_->indices, a_->weights, decode_skip_);
-#else
-    for (int r = 0; r < plan.rows; ++r)
-      SkipDecodeExpertRow(a_->indices + plan.Offset(r), a_->weights + plan.Offset(r), plan.Width(r), decode_skip_);
-#endif
-  }
+  bool DecodeSkipLive() const noexcept { return crucible::nemochonk::DecodeSkipLive(decode_skip_, prefill_); }
+  void MaybeSkipDecodeExperts(int rows, int stride = kTop) { ApplyDecodeExpertSkip(a_->indices, a_->weights, rows, stride, decode_skip_, prefill_); }
+  template <class Plan> void MaybeSkipDecodeExperts(const Plan& plan) { ApplyDecodeExpertSkip(plan, a_->indices, a_->weights, decode_skip_, prefill_); }
   void Mixture(const ExpertWeights& w, int m, bool draft, [[maybe_unused]] bool shortcut_panel=false
 #ifdef __HIPCC__
                , bool input_panel = false, kernels::native_wide::BufFormat* out_fmt = nullptr

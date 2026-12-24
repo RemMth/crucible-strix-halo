@@ -276,7 +276,7 @@ pub(super) fn build_engine_options<S: Startup>(
     if let Some(h) = args.str("draft_overlay_sha256") {
         engine_options.extend(["--draft-overlay-sha256".into(), h]);
     }
-    if family.model == FamilyId::NemoChonk {
+    if caps.supports_decode_expert_skip {
         if let Some(k) = args.int("decode_expert_top_k").filter(|v| *v > 0) {
             engine_options.extend(["--decode-expert-top-k".into(), k.to_string()]);
         }
