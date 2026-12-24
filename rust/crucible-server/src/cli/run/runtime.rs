@@ -270,6 +270,22 @@ pub(super) fn build_engine_options<S: Startup>(
     if let Some(l) = args.str("lora") {
         engine_options.extend(["--lora".into(), l]);
     }
+    if caps.plugin_name == "nemochonk" {
+        if let Some(n) = args.int("mtp_attn_window") {
+            engine_options.extend(["--mtp-attn-window".into(), n.to_string()]);
+        }
+        if let Some(n) = args.int("mtp_adapt") {
+            engine_options.extend(["--mtp-adapt".into(), n.to_string()]);
+        }
+        if let Some(n) = args.int("lookup_shared") {
+            engine_options.extend(["--lookup-shared".into(), n.to_string()]);
+        }
+    } else if args.int("mtp_attn_window").is_some()
+        || args.int("mtp_adapt").is_some()
+        || args.int("lookup_shared").is_some()
+    {
+        return Err(m.error("--mtp-attn-window, --mtp-adapt and --lookup-shared are NemoChonk only"));
+    }
     if let Some(p) = args.str("draft_overlay") {
         engine_options.extend(["--draft-overlay".into(), p]);
     }

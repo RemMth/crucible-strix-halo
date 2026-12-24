@@ -62,6 +62,17 @@ Settings ParseArgs(const ServeConfig& config) {
     } else if (flag == "--mtp-window") {
       load.mtp_window = ServeNumber<int>(value);
       if (load.mtp_window < 0 || load.mtp_window > 262144) throw std::runtime_error("--mtp-window must be in [0,262144]");
+    } else if (flag == "--mtp-attn-window") {
+      load.mtp_attn_window = ServeNumber<int>(value);
+      if (load.mtp_attn_window < 0 || load.mtp_attn_window > 262144)
+        throw std::runtime_error("--mtp-attn-window must be in [0,262144]");
+    } else if (flag == "--mtp-adapt") {
+      load.mtp_adapt = ServeNumber<int>(value);
+      if (load.mtp_adapt != 0 && load.mtp_adapt != 1) throw std::runtime_error("--mtp-adapt must be 0 or 1");
+    } else if (flag == "--lookup-shared") {
+      load.lookup_shared = ServeNumber<int>(value);
+      if (load.lookup_shared != 0 && load.lookup_shared != 1)
+        throw std::runtime_error("--lookup-shared must be 0 or 1");
     } else if (flag == "--fit") {
       if (value != "auto" && value != "off") throw std::runtime_error("--fit must be auto or off");
       session.fit = value == "auto";

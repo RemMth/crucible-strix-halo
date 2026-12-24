@@ -3,6 +3,7 @@
 #include "../switches.h"
 #include <cstdio>
 #include "../layers/numerics.h"
+#include "../model/nemochonk/decode_opt.h"
 #include "../model/nemochonk/model.h"
 #include "../model/nemochonk/dflash2_pack.h"
 #include "../model/nemochonk/schema.h"
@@ -270,6 +271,8 @@ class NemoSession final : public ffi::SessionBackend {
     std::vector<int> output;  // the emitted tokens, for the check of Append
     PrefixCache::Resident cache;
     std::optional<LookupIndex> lookup;
+    float accept_ema = 0.70f;
+    float lookup_ema = 0.70f;
     SpecStats stats;
     std::shared_ptr<Constraint> grammar;
     bool dead_end = false;
@@ -300,6 +303,10 @@ class NemoSession final : public ffi::SessionBackend {
   };
   using KvController = KvSegmentController<SegmentOps, NemoPromptFifo, OffGridCheckpoint>;
  public:
+  void SetDecodeOpts(bool mtp_adapt, bool lookup_shared) {
+    mtp_adapt_ = mtp_adapt;
+    lookup_shared_ = lookup_shared;
+  }
   NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1,
               ConstraintFactory constraints={}, NemoPagedOptions paged_opts={})
       : model_(model), cache_(model,cache_mib,resume,draft), capacity_(capacity), draft_(draft),
@@ -1482,6 +1489,7 @@ class NemoSession final : public ffi::SessionBackend {
     }
     if (s.grammar) s.progress.constraint_counts = s.grammar->counts;
     if (spec_stats_ && s.progress.has_draft) PrintSpecStats(s, model_.HasDFlash());
+    if (lookup_shared_ && !s.cache.ids.empty()) shared_lookup_.Append(s.cache.ids);
     Release(s);
     s.progress.cache_bytes = paged_ ? kv_->CachedBytes() : cache_.Bytes();
     s.progress.kind = CRUCIBLE_EVENT_DONE;
@@ -1574,9 +1582,15 @@ class NemoSession final : public ffi::SessionBackend {
         const int slot_depth = model_.HasDFlash()
             ? (ids.size() == 1 ? model_.DFlashMaxSpec() : BatchDFlashDepth(int(ids.size())))
             : (ids.size() == 1 ? kTreeDepth : BatchDraftDepth(int(ids.size()), exact_batch));
-        const int depth = verify ? std::min({s.request.spec,remaining-1,slot_depth}) : 0;
+        int depth = verify ? std::min({s.request.spec,remaining-1,slot_depth}) : 0;
+        if (verify && !model_.HasDFlash())
+          depth = AdaptDraftDepth(depth, int(ids.size()), s.accept_ema, mtp_adapt_);
         if (verify && s.lookup && remaining>1) {
-          matches[i]=s.lookup->Draft(std::min({limit,s.request.lookup,remaining-1}));
+          int lu = std::min({limit,s.request.lookup,remaining-1});
+          lu = AdaptLookupDepth(lu, s.lookup_ema, mtp_adapt_);
+          matches[i]=s.lookup->Draft(lu);
+          if (matches[i].empty() && lookup_shared_ && !shared_lookup_.Empty())
+            matches[i]=shared_lookup_.DraftFrom(s.cache.ids, lu);
           if (spec_stats_) ++s.stats.probes;
         }
         rows[i] = {s.index,s.last,s.cursor,matches[i].empty() ? depth : 0,
@@ -1593,14 +1607,18 @@ class NemoSession final : public ffi::SessionBackend {
           s.dflash_lineage.routes = s.routes;
           if (rows[i].route.NonNative() && !s.reply_tenant) s.dflash_lineage.cacheable = false;
         }
+        const int accepted_now = int(s.progress.draft_accepted-before);
+        if (input.size()>1) s.accept_ema = UpdateAcceptEma(s.accept_ema, accepted_now, int(input.size())-1);
         if (spec_stats_) {
           ++s.stats.widths.at(input.size()-1);
           if (!matches[i].empty()) {
             ++s.stats.hits;
             s.stats.proposed+=int(matches[i].size());
-            s.stats.accepted+=int(s.progress.draft_accepted-before);
+            s.stats.accepted+=accepted_now;
           }
         }
+        if (!matches[i].empty())
+          s.lookup_ema = UpdateAcceptEma(s.lookup_ema, accepted_now, int(matches[i].size()));
         return kept;
       };
       if (model_.HasDFlash()) {
@@ -2258,6 +2276,9 @@ class NemoSession final : public ffi::SessionBackend {
   }
   Model& model_;
   const bool spec_stats_ = SwitchText("CRUCIBLE_SPEC_STATS") != nullptr;
+  bool mtp_adapt_ = true;
+  bool lookup_shared_ = true;
+  LookupIndex shared_lookup_{8, 131072, LookupIndex::Mode::PrimaryOnly};
   PrefixCache cache_;
   int capacity_;
   bool draft_, poisoned_ = false, paged_ = false;
@@ -2368,6 +2389,9 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
           return LoadTekkenConstraintVocab(ckpt + "/tekken.json", kVocab, kEos, {kToolCalls, kArgs});
         })),
         network_(cfg.checkpoint,context_,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256) {
+    network_.SetMtpAttnWindow(cfg.mtp_attn_window);
+    mtp_adapt_ = cfg.mtp_adapt != 0;
+    lookup_shared_ = cfg.lookup_shared != 0;
     if (!cfg.dflash_dir.empty()) {
       if (!cfg.draft_overlay.empty())
         throw ffi::Failure(CRUCIBLE_E_CONFIG,"NemoChonk: --dflash cannot be combined with --draft-overlay");
@@ -2450,6 +2474,7 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     auto session = std::make_unique<NemoSession>(
         network_,cap,draft_,cfg.cache_mib,cfg.slot_resume,cfg.slots,
         ServeConstraintFactory(constraints_,kThinkEnd,kThinkStart), std::move(paged_opts));
+    session->SetDecodeOpts(mtp_adapt_, lookup_shared_);
     created_ = true;
     return session;
   }
@@ -2478,6 +2503,8 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
   bool created_ = false;
   int context_, reserve_mib_;
   bool draft_;
+  bool mtp_adapt_ = true;
+  bool lookup_shared_ = true;
   std::shared_ptr<ConstraintService> constraints_;
   Network network_;
 };

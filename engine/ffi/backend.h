@@ -61,6 +61,10 @@ struct LoadConfig {
   // Optional external DFlash 2 drafter directory for NemoChonk (CLI --dflash / --dflash-tree).
   std::string dflash_dir;
   bool dflash_tree = false;
+  // NemoChonk lossless decode opts. Defaults match the optimized plugin.
+  int mtp_attn_window = 8192;  // 0: full-prefix MTP draft attention
+  int mtp_adapt = 1;           // 0: stock depth caps only
+  int lookup_shared = 1;       // 0: per-request lookup only
 };
 
 struct EngineInfo {

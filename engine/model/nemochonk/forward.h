@@ -7,6 +7,7 @@
 #include "weights.h"
 #include "ops.h"
 #include "dsa.h"
+#include "decode_opt.h"
 #include "gdp.h"
 #include "linear.h"
 #ifdef __HIPCC__
@@ -1831,10 +1832,12 @@ class Network final : public Model {
     }
 #ifdef __HIPCC__
     if (pass_) gpu::AttendBatch(pass_->attention[layer],&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,
-                               a_->iw,a_->heads,layer==kDsa,DevicePass()->attention[layer].rows);
+                               a_->iw,a_->heads,layer==kDsa,DevicePass()->attention[layer].rows,
+                               layer==kDsa ? DraftAttnWindow(mtp_attn_window_, pass_->attention[layer].context) : 0);
     else if (dflash_wide_verify_ && dflash_wide_fork_.Branched()) AttendWideTree16(layer, pos, m);
     else slot_->kv[layer].Attend(&a_->gpu.attention,a_->q,a_->k,a_->v,a_->iq,a_->ik,a_->iw,a_->heads,
-                                  pos,m,layer==kDsa,exact_,prefill_,Tiles(),layer==kDsa ? draft_fork_ : fork_);
+                                  pos,m,layer==kDsa,exact_,prefill_,Tiles(),layer==kDsa ? draft_fork_ : fork_,
+                                  layer==kDsa ? DraftAttnWindow(mtp_attn_window_, pos+m) : 0);
 #else
     for (int i=0;i<m;++i)
       Dsa(a_->heads+i*4096,a_->q+i*4096,a_->k+i*256,a_->v+i*256,a_->iq+i*512,
@@ -2207,6 +2210,11 @@ class Network final : public Model {
   SlotState* slot_=nullptr;
   int selected_slot_ = 0;
   int configured_slots_ = 1;
+  int mtp_attn_window_ = kDefaultMtpAttnWindow;
+ public:
+  void SetMtpAttnWindow(int window) { mtp_attn_window_ = window < 0 ? 0 : window; }
+  int MtpAttnWindow() const { return mtp_attn_window_; }
+ private:
 #ifdef __HIPCC__
   gpu::UnifiedKvSlab kv_slab_;
   uint16_t* Tiles() const { return reinterpret_cast<uint16_t*>(tiles_.Data()); }

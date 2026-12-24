@@ -453,6 +453,37 @@ class LookupIndex {
     return out;
   }
 
+  // Match `suffix` against this index without requiring the suffix to be the
+  // index tail. Used by the cross-request shared lookup cache.
+  std::vector<int> DraftFrom(std::span<const int> suffix, int depth, int max_match = 32) const {
+    if (depth <= 0 || suffix.size() <= size_t(min_) || LiveSize() <= size_t(min_) || ring_.empty()) return {};
+    const uint64_t h = HashSlice(suffix.data() + suffix.size() - size_t(min_), size_t(min_));
+    const uint16_t b = uint16_t(h & table_mask_);
+    const uint32_t want_tag = uint32_t(h >> 32);
+    const int64_t min_valid_end = int64_t(window_start_ + size_t(min_));
+    int probes = int(LiveSize());
+    Match best;
+    for (int64_t end = buckets_[b]; end >= min_valid_end && probes-- > 0; end = prev_[size_t(end) & mask_]) {
+      if (tag_[size_t(end) & mask_] != want_tag) continue;
+      const int avail = int(std::min({size_t(max_match), size_t(end) - window_start_, suffix.size()}));
+      int length = 0;
+      while (length < avail &&
+             ring_[(size_t(end) - size_t(length) - 1) & mask_] == suffix[suffix.size() - size_t(length) - 1]) {
+        ++length;
+      }
+      if (length < min_ || length <= best.length) continue;
+      best = {end, length};
+      if (length == max_match) break;
+    }
+    if (best.end < 0 || size_t(best.end) >= total_len_) return {};
+    const size_t copy_len = std::min<size_t>(size_t(depth), total_len_ - size_t(best.end));
+    if (!copy_len) return {};
+    std::vector<int> out;
+    out.reserve(copy_len);
+    for (size_t i = 0; i < copy_len; ++i) out.push_back(ring_[(size_t(best.end) + i) & mask_]);
+    return out;
+  }
+
   // A neural first token can select an older occurrence of the same suffix. Neither the
   // predicted token nor an overlapping LZ copy enters history until the target verifies it.
   // When a prompt list is indexed, an answer-history match whose spliced next list entry starts

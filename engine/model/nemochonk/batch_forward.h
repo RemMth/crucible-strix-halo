@@ -114,9 +114,18 @@ inline void Network::ProposeBatch(std::span<const DecodeRow> rows,gpu::Windows& 
     Buffer::Upload(DevicePass(),&p,sizeof(p));
     DraftRows(p,p.count);
     int ids[kMaxSlots];
-    Buffer::Fetch(ids,a_->gpu.target,p.count*sizeof(int));
     std::array<float,kMaxSlots*gpu::kCandidates> scores;
+#ifdef __HIPCC__
+    // One stream sync for both D2H copies. hipMemcpy would stall twice.
+    HIP_OK(hipMemcpyAsync(ids,a_->gpu.target,p.count*sizeof(int),hipMemcpyDeviceToHost,0));
+    if (!exact_)
+      HIP_OK(hipMemcpyAsync(scores.data(),a_->gpu.maxima,p.count*gpu::kCandidates*sizeof(float),
+                            hipMemcpyDeviceToHost,0));
+    HIP_OK(hipStreamSynchronize(0));
+#else
+    Buffer::Fetch(ids,a_->gpu.target,p.count*sizeof(int));
     if (!exact_) Buffer::Fetch(scores.data(),a_->gpu.maxima,p.count*gpu::kCandidates*sizeof(float));
+#endif
     for (int i=0;i<p.count;++i) {
       auto& w=windows[active_rows[i]];
       const auto action=exact_ ? DraftAction::Continue : PlanDraft(step,ScoreLead(scores.data()+i*gpu::kCandidates));

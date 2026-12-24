@@ -54,14 +54,23 @@ struct DsaBatch {
   const int32_t* page_ids = nullptr;
   void* const* kv_segs = nullptr;
   DsaIndexPage* const* idx_segs = nullptr;
+  // Draft-only local index window. 0 scores the full visible prefix.
+  // Target verification never sets this; drafts stay lossless because the
+  // target still samples from the full-context distribution.
+  int window = 0;
 
   NEMO_DSA_HD constexpr int visible(int r) const {
     const int n = first + r + 1;
     return n < context ? n : context;
   }
+  NEMO_DSA_HD constexpr int score_begin(int r) const {
+    const int vis = visible(r);
+    if (window <= 0 || vis <= window) return 0;
+    return vis - window;
+  }
   constexpr bool valid() const {
     return queries >= 0 && queries <= 65535 && context >= 0 && context <= kDsaContext &&
-           first >= -1 && first < kDsaContext;
+           first >= -1 && first < kDsaContext && window >= 0;
   }
 };
 
@@ -320,6 +329,7 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
                                                     float* __restrict__ scores, Batch batch) {
   const int r = blockIdx.y, lane = threadIdx.x & 7;
   const int visible = batch.visible(r);
+  const int begin = batch.score_begin(r);
   const int32_t* pt = nullptr;
   DsaIndexPage* const* idx_segs = nullptr;
   if constexpr (std::is_same_v<Batch, DsaBatch>) {
@@ -355,7 +365,7 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
   for (int step = 0; step < 64; step += 16) {
     const int slot = step + (threadIdx.x >> 3), p = blockIdx.x * 64 + slot;
     float score = -inf;
-    if (p < visible) {
+    if (p < visible && p >= begin) {
       DsaU32x4 raw;
       unsigned bits;
       if constexpr (DraftShift) {

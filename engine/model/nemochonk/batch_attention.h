@@ -13,7 +13,13 @@ struct AttentionMap {
 struct AttentionView {
   const CacheRow* rows;
   int context;
+  int window = 0;
   __device__ int visible(int r) const { return rows[r].pos+1; }
+  __device__ int score_begin(int r) const {
+    const int vis = visible(r);
+    if (window <= 0 || vis <= window) return 0;
+    return vis - window;
+  }
 };
 
 // Write every KV and index key before any query can use it. Each block
@@ -61,7 +67,8 @@ __global__ void PackRows(const CacheRow* rows, const float* key, const float* va
 
 inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const float* q,
                         const float* key, const float* value, const float* iq, const float* ik,
-                        const float* iw, float* out, bool draft, const CacheRow* rows=nullptr) {
+                        const float* iw, float* out, bool draft, const CacheRow* rows=nullptr,
+                        int draft_window=0) {
   using namespace k::dsa_detail;
   if (!rows) {
     Buffer::Upload(a->batch,map.rows,map.count*sizeof(CacheRow));
@@ -81,7 +88,7 @@ inline void AttendBatch(const AttentionMap& map, AttentionScratch* a, const floa
     auto* partials=reinterpret_cast<Partial*>(a->partials);
     for (int i=0;i<map.count;i+=limit) {
       const int n=std::min(limit,map.count-i);
-      AttentionView view{rows+i,map.context};
+      AttentionView view{rows+i,map.context,draft ? draft_window : 0};
       if (sparse) {
         index_scores<6, AttentionView, kDraft><<<dim3((map.context+63)/64,n),128>>>(a->queries+i,nullptr,a->scores,view);
         HIP_OK(k::launch_dsa_select_fast(a->scores,a->ids,view,n,count,a->retained,sizeof(a->retained),nullptr));

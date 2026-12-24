@@ -803,7 +803,8 @@ class Cache {
   }
   void Attend(AttentionScratch* a, const float* q, const float* key, const float* value,
               const float* iq, const float* ik, const float* iw, float* out,
-              int pos, int m, bool draft, bool exact, bool prefill, uint16_t* scratch, TreeFork fork = {}) {
+              int pos, int m, bool draft, bool exact, bool prefill, uint16_t* scratch, TreeFork fork = {},
+              int draft_window = 0) {
     if (draft) PackDraft<<<m, 256>>>(key, value, static_cast<k::DsaDraftRow*>(kv_), dev_page_ids_, pos, dev_kv_segs_);
     else HIP_OK(k::launch_dsa_pack_kv(key, value, static_cast<k::DsaKvRow*>(kv_), m, nullptr, dev_page_ids_, pos, dev_kv_segs_));
     const int context = pos + m, count = std::min(context, k::kDsaTopK);
@@ -842,7 +843,8 @@ class Cache {
     for (int r = 0; r < m;) {
       if (wide) {
         const int q_batch = std::min(kStreamBatch, m - r);
-        k::DsaBatch score_batch{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
+        k::DsaBatch score_batch{q_batch, context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_,
+                                draft ? draft_window : 0};
         auto* packed = reinterpret_cast<IndexPanelF16*>(a->scores);
         int* selected_ids = nullptr;
         HIP_OK(k::launch_dsa_panel_select_f16(a->queries + r, pages_, score_batch, count, packed, !packed_keys,
@@ -851,7 +853,8 @@ class Cache {
         packed_keys = true;
         for (int sub = 0; sub < q_batch; sub += mqa_limit) {
           const int sub_q = std::min(mqa_limit, q_batch - sub);
-          k::DsaBatch sub_batch{sub_q, context, pos + r + sub, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
+          k::DsaBatch sub_batch{sub_q, context, pos + r + sub, dev_page_ids_, dev_kv_segs_, dev_idx_segs_,
+                                draft ? draft_window : 0};
           HIP_OK(k::launch_dsa_gather_fp8(q + (r + sub) * 4096, static_cast<const k::DsaKvRow*>(kv_),
                                           selected_ids + size_t(sub) * count, out + (r + sub) * 4096, sub_batch,
                                           count, reinterpret_cast<Partial*>(a->partials), nullptr));
@@ -861,7 +864,8 @@ class Cache {
       }
       const bool tiled = r >= first;
       const int boundary = tiled ? m : std::min(m, first);
-      k::DsaBatch batch{std::min(limit, boundary - r), context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_};
+      k::DsaBatch batch{std::min(limit, boundary - r), context, pos + r, dev_page_ids_, dev_kv_segs_, dev_idx_segs_,
+                        draft ? draft_window : 0};
       if (fork.Branched()) {
         // An eight-row tree fits in a single score batch, even at 1M.
         Require(!panel && batch.queries == m, "invalid tree attention pass");

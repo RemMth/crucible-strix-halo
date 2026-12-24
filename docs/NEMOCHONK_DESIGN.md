@@ -169,6 +169,8 @@ The default minimum is eight IDs. The longest match wins, up to 32 IDs. A tie us
 A miss keeps the configured MTP depth. A hit replaces MTP for that pass only.
 Nano uses the primary host index. It does not build the four-token table for adaptive lookup.
 Both lookup settings use the same GPU buffers and rollback banks.
+`--lookup-shared 1` (default) also searches a process-wide suffix index of finished requests after a local miss.
+`--mtp-attn-window 8192` (default) limits MTP draft index scoring to the last 8,192 positions once the prefix is longer. Target verification stays full-context. `--mtp-adapt 1` (default) trims draft and lookup depth from recent acceptance. All three change drafts only.
 
 Each request can use at most `floor(32 / active) - 1` proposals. The pass also respects the remaining output limit.
 The target samples each row with the original request settings. The first mismatch ends the span.
