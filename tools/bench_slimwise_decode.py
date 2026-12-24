@@ -202,8 +202,8 @@ QUALITY_TASKS = [
     },
     {
         "name": "extraction",
-        "prompt": "Extract the email only: Contact Marie at marie.curie@example.fr before Friday.",
-        "check": lambda t: "marie.curie@example.fr" in t.lower(),
+        "prompt": "Extract the email only: Contact Marie at marie.curie@example.com before Friday.",
+        "check": lambda t: "marie.curie@example.com" in t.lower(),
     },
 ]
 
