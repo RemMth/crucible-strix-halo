@@ -14,9 +14,10 @@ use crate::request::{Request, MAX_THINK_MOE_TOP_K};
 use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use indexmap::IndexMap;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 /// server/backend.py: QUEUED_SECONDS
 pub const QUEUED_SECONDS: f64 = 0.01;
@@ -58,7 +59,7 @@ pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 3] = [
 pub const OUTPUT_TIMED_OUT: &str = "The output consumer timed out. Retry the request.";
 
 /// server/backend.py: ENGINE_KEEP_SWITCHES (RA-15: the only CRUCIBLE_* engine switches that serve passes on)
-pub const ENGINE_KEEP_SWITCHES: [&str; 54] = [
+pub const ENGINE_KEEP_SWITCHES: [&str; 56] = [
     "CRUCIBLE_ABLATE",
     "CRUCIBLE_ABLATE_MODE",
     "CRUCIBLE_COMPACT_STATE",
@@ -103,6 +104,8 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 54] = [
     "CRUCIBLE_QSA_KV_QUANT",
     "CRUCIBLE_QSA_POOL_BF16",
     "CRUCIBLE_ROPE_MODE",
+    "CRUCIBLE_ROUTER_BIAS",
+    "CRUCIBLE_ROUTE_DUMP",
     "CRUCIBLE_SERVE_PROFILE",
     "CRUCIBLE_SPEC_SPAN",
     "CRUCIBLE_SPEC_STATS",
@@ -116,8 +119,8 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 54] = [
 ];
 /// Opt-in server-only env var for per-request prefix-cache hit/miss telemetry logging (`--log-prefix-cache`).
 pub const LOG_PREFIX_CACHE_ENV: &str = "CRUCIBLE_LOG_PREFIX_CACHE";
-/// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec server-only vars).
-pub const SERVER_ONLY_VARIABLES: [&str; 7] = [
+/// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec/identity server-only vars).
+pub const SERVER_ONLY_VARIABLES: [&str; 8] = [
     "CRUCIBLE_NO_UPDATE_CHECK",
     "CRUCIBLE_UPDATE_CHECK",
     "CRUCIBLE_CLIENT_REQUEST_ID_HEADER",
@@ -125,6 +128,7 @@ pub const SERVER_ONLY_VARIABLES: [&str; 7] = [
     "CRUCIBLE_PLUGIN_DIR",
     "CRUCIBLE_ROOT",
     "CRUCIBLE_PRIVATE_RUNTIME_REEXEC",
+    crate::identity::FULL_DIGEST_ENV,
 ];
 
 /// Resolve opt-in prefix-cache telemetry logging from `--log-prefix-cache` or `CRUCIBLE_LOG_PREFIX_CACHE`.
@@ -243,6 +247,8 @@ pub fn family_stop_ids(checkpoint: &Path) -> Vec<i64> {
             }
         }
         INKLING2_STOP_IDS.to_vec()
+    } else if crate::cli::formats::is_muse_glimmer(checkpoint) {
+        crucible_chat::muse_glimmer::STOP_TOKEN_IDS.map(i64::from).to_vec()
     } else {
         STOP_IDS.to_vec()
     }
@@ -262,6 +268,9 @@ pub fn family_markers(checkpoint: &Path) -> [i64; 3] {
     } else if crate::cli::formats::is_inkling2(checkpoint) {
         use crucible_chat::inkling2::{CONTENT_INVOKE_TOOL_JSON_ID, END_MESSAGE_ID};
         [END_MESSAGE_ID, CONTENT_INVOKE_TOOL_JSON_ID, END_MESSAGE_ID].map(i64::from)
+    } else if crate::cli::formats::is_muse_glimmer(checkpoint) {
+        use crucible_chat::muse_glimmer::{EOM_TOKEN_ID, EOT_TOKEN_ID, MESSAGE_TOKEN_ID};
+        [EOM_TOKEN_ID, MESSAGE_TOKEN_ID, EOT_TOKEN_ID].map(i64::from)
     } else {
         lines::MARKERS
     }
@@ -342,14 +351,25 @@ pub struct EngineConfig {
     pub tool_sampling_ready: bool,
     pub tool_sampling_multi_ready: bool,
     pub tool_match_ready: bool,
+    pub thinking_dry_ready: bool,
     pub think_moe_start_ready: bool,
     /// The engine tells apart paused requests with equal tokens by the `slot_generation` of the pause.
     pub pause_id_ready: bool,
+    pub router_bias_ready: bool,
+    pub route_dump_ready: bool,
+    pub has_dflash: bool,
+    pub max_spec: i64,
     pub think_moe_top_k_max: i64,
     pub model: ModelInfo,
     pub model_reported: bool,
     pub ping_op: bool,
     pub kv_pool_op: bool,
+    pub kv_pool_release_op: bool,
+    pub cache_breakpoints_op: bool,
+    /// The engine holds a request at `pause_at` and takes the `append` op.
+    pub append_op: bool,
+    /// The engine can open a request as a copy of a slot that just ended its prompt (fork.rs).
+    pub fork_op: bool,
 }
 
 impl Default for EngineConfig {
@@ -379,18 +399,32 @@ impl Default for EngineConfig {
             tool_sampling_ready: false,
             tool_sampling_multi_ready: false,
             tool_match_ready: false,
+            thinking_dry_ready: false,
             think_moe_start_ready: false,
             pause_id_ready: false,
+            router_bias_ready: false,
+            route_dump_ready: false,
+            has_dflash: false,
+            max_spec: 0,
             think_moe_top_k_max: 0,
             model: legacy_model(),
             model_reported: false,
             ping_op: false,
             kv_pool_op: false,
+            kv_pool_release_op: false,
+            cache_breakpoints_op: false,
+            append_op: false,
+            fork_op: false,
         }
     }
 }
 
 impl EngineConfig {
+    /// Return the typed scheduler capability policy for `self.model.arch`.
+    pub fn policy(&self) -> super::family_policy::SchedFamilyPolicy {
+        super::family_policy::SchedFamilyPolicy::from_arch(&self.model.arch)
+    }
+
     pub fn sampling_limits(&self) -> crate::traits::SamplingLimits {
         crate::traits::SamplingLimits {
             // A fallback vocabulary is not proof of a loaded family.
@@ -398,13 +432,10 @@ impl EngineConfig {
             tool_sampling: self.tool_sampling_ready,
             tool_sampling_multi: self.tool_sampling_ready && self.tool_sampling_multi_ready,
             // A positive protocol limit alone cannot give a dense or fixed-route model an MoE override.
-            think_moe_top_k_max: match self.model.arch.as_str() {
-                "qwen4_moe" | "qwen4_exp" | "glm5_next" | "inkling2_loop" | "deepseek_v41" | "nemochonk"
-                    if self.model_reported =>
-                {
-                    self.think_moe_top_k_max
-                }
-                _ => 0,
+            think_moe_top_k_max: if self.model_reported && self.policy().supports_think_moe_override {
+                self.think_moe_top_k_max
+            } else {
+                0
             },
         }
     }
@@ -469,6 +500,7 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     config.tool_sampling_ready = int_of(ready.get("tool_sampling")) == Some(1);
     config.tool_sampling_multi_ready = int_of(ready.get("tool_sampling_multi")) == Some(1);
     config.tool_match_ready = config.tool_sampling_multi_ready && int_of(ready.get("tool_match_len")) == Some(1);
+    config.thinking_dry_ready = int_of(ready.get("thinking_dry")) == Some(1);
     config.think_moe_top_k_max = match ready.get("think_moe_top_k_max") {
         None => 0,
         Some(Value::Int(n)) if (0..=MAX_THINK_MOE_TOP_K).contains(n) => *n,
@@ -478,10 +510,23 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     if let Some(model) = ready.get("model") {
         config.model = ready_model(model, &config.stop_ids)?;
     }
+    let policy = config.policy();
     config.think_moe_start_ready = config.model_reported
-        && config.model.arch == "nemochonk"
+        && policy.supports_think_moe_start
         && matches!(ready.get("think_moe_start"), Some(Value::Int(1)));
     config.pause_id_ready = config.think_moe_start_ready && matches!(ready.get("pause_id"), Some(Value::Int(1)));
+    config.router_bias_ready = config.model_reported
+        && policy.supports_router_bias
+        && matches!(ready.get("router_bias"), Some(Value::Int(1)));
+    config.route_dump_ready = config.model_reported
+        && policy.supports_route_dump
+        && matches!(ready.get("route_dump"), Some(Value::Int(1)));
+    config.has_dflash = matches!(ready.get("has_dflash"), Some(Value::Bool(true)));
+    config.max_spec = match ready.get("max_spec") {
+        None => 0,
+        Some(Value::Int(n)) if (0..=super::batch::SPEC_SPAN_MAX as i64).contains(n) => *n,
+        _ => return Err(SchedError::protocol("The engine did not return a valid max_spec value.")),
+    };
     Ok(())
 }
 
@@ -569,6 +614,9 @@ impl PixelFiles for crate::vision::pixel_files::PixelFiles {
     fn remove(&self) {
         let _ = crate::vision::pixel_files::PixelFiles::remove(self);
     }
+    fn share(&self) -> Option<Box<dyn PixelFiles>> {
+        Some(Box::new(crate::vision::pixel_files::PixelFiles::share(self)))
+    }
 }
 
 impl PixelStore for crate::vision::pixel_files::PixelStore {
@@ -593,6 +641,35 @@ impl PixelStore for NoPixels {
     }
 }
 
+const ENGINE_STOPPED: &str = "The engine stopped.";
+/// The most release calls that can wait at the same time.
+pub const MAX_KV_POOL_RELEASES: usize = 8;
+
+/// A queued KV segment release.
+pub struct KvPoolRelease {
+    pub target_segments: u32,
+    pub reply: mpsc::SyncSender<Dict>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl KvPoolRelease {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// The caller's side of a KvPoolRelease. Its drop cancels a release that did not start.
+pub struct KvPoolReleaseWaiter {
+    pub reply: mpsc::Receiver<Dict>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for KvPoolReleaseWaiter {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 /// The state that the HTTP threads, the worker, the reader and the watchdog share (the EngineBackend attributes
 /// that more than one thread reads).
 pub struct Shared {
@@ -603,6 +680,8 @@ pub struct Shared {
     pub fatal: Mutex<Option<String>>,
     /// self.jobs (queue.Queue(maxsize=64))
     pub jobs: BoundedQueue<Arc<SchedJob>>,
+    /// Continuations of held jobs (append.rs). At most one for each slot.
+    pub(super) appends: Mutex<VecDeque<Arc<SchedJob>>>,
     /// self.owned_jobs under self.ownership_lock: id(job) -> job.
     pub owned: Mutex<IndexMap<usize, Arc<SchedJob>>>,
     pub admission: Mutex<Admission>,
@@ -625,6 +704,10 @@ pub struct Shared {
     pub kv_pool_cache: Mutex<Option<(f64, Dict)>>,
     pub kv_pool_requested: AtomicBool,
     pub kv_pool_ready: Arc<Event>,
+    /// Completed engine-job counters for GET /metrics.
+    pub prom: crate::metrics_prom::Counters,
+    /// Waiting POST /v1/crucible/kv-pool/release calls, at most MAX_KV_POOL_RELEASES live ones.
+    pub kv_pool_releases: Mutex<VecDeque<KvPoolRelease>>,
 }
 
 impl Shared {
@@ -639,6 +722,7 @@ impl Shared {
             closed: Event::new(),
             fatal: Mutex::new(None),
             jobs: BoundedQueue::new(64),
+            appends: Mutex::new(VecDeque::new()),
             owned: Mutex::new(IndexMap::new()),
             admission: Mutex::new(Admission::new(pending_limit)),
             work_ready: Arc::new(Event::new()),
@@ -654,7 +738,40 @@ impl Shared {
             kv_pool_cache: Mutex::new(None),
             kv_pool_requested: AtomicBool::new(false),
             kv_pool_ready: Arc::new(Event::new()),
+            prom: crate::metrics_prom::Counters::default(),
+            kv_pool_releases: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Queue a KV segment release for the worker. A stopped worker drops the sender.
+    pub fn request_kv_pool_release(&self, target_segments: u32) -> Result<KvPoolReleaseWaiter, ApiError> {
+        let mut releases = lock(&self.kv_pool_releases);
+        // close_jobs sets `closed` before it takes this lock, so no call can enter the queue after its clear.
+        if self.closed.is_set() {
+            return Err(ApiError::status(ENGINE_STOPPED, 503));
+        }
+        releases.retain(|release| !release.is_cancelled());
+        if releases.len() >= MAX_KV_POOL_RELEASES {
+            return Err(ApiError::status("Too many KV segment releases are waiting. Try again.", 503));
+        }
+        let (reply, waiter) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        releases.push_back(KvPoolRelease { target_segments, reply, cancelled: cancelled.clone() });
+        drop(releases);
+        self.work_ready.set();
+        Ok(KvPoolReleaseWaiter { reply: waiter, cancelled })
+    }
+
+    /// Queue a KV segment release and wait for its reply. A caller that gives up cancels a release that did not start.
+    pub fn release_kv_pool(&self, target_segments: u32, timeout: std::time::Duration) -> Result<Dict, ApiError> {
+        let waiter = self.request_kv_pool_release(target_segments)?;
+        waiter.reply.recv_timeout(timeout).map_err(|error| {
+            let text = match error {
+                mpsc::RecvTimeoutError::Timeout => "The engine did not release KV segments in time. Try again.",
+                mpsc::RecvTimeoutError::Disconnected => ENGINE_STOPPED,
+            };
+            ApiError::status(text, 503)
+        })
     }
 
     pub fn push_slot_outcome(&self, session_key: u64, outcome: SlotFinishReason) {
@@ -745,6 +862,33 @@ impl Shared {
         lock(&self.made).get(&key).and_then(std::sync::Weak::upgrade)
     }
 
+    /// Own a job that the queue function accepts. A refused job loses its pixel files.
+    pub(super) fn own(&self, job: &Arc<SchedJob>, queue: impl FnOnce() -> bool) -> SchedResult<()> {
+        // The worker can take the siblings as soon as the queue has the job.
+        let jobs = super::fork::group(job);
+        let mut owned = lock(&self.owned);
+        let refusal = if self.closed.is_set() || self.fatal().is_some() {
+            Some("The engine is not available. Check its stderr log.")
+        } else if !queue() {
+            Some("The request queue is full. Try again later.")
+        } else {
+            None
+        };
+        if let Some(text) = refusal {
+            super::fork::remove_pixels(job);
+            return Err(SchedError::Api(ApiError::status(text, 503)));
+        }
+        for job in &jobs {
+            owned.insert(job.key(), job.clone());
+        }
+        self.outstanding.fetch_add(jobs.len(), Ordering::Relaxed);
+        drop(owned);
+        for job in &jobs {
+            self.remember(job);
+        }
+        Ok(())
+    }
+
     fn remember(&self, job: &Arc<SchedJob>) {
         let mut made = lock(&self.made);
         made.retain(|_, weak| weak.strong_count() > 0);
@@ -804,6 +948,7 @@ impl Shared {
     pub fn close_jobs(&self) {
         let mut owned = lock(&self.owned);
         self.closed.set();
+        lock(&self.kv_pool_releases).clear();
         self.work_ready.set();
         let text = self.fatal().unwrap_or_else(|| "The engine was stopped. Retry the request.".into());
         for job in owned.values() {
@@ -818,6 +963,7 @@ impl Shared {
         owned.clear();
         self.outstanding.store(0, Ordering::Relaxed);
         self.jobs.drain();
+        lock(&self.appends).clear();
     }
 
     /// server/backend.py: _next. The next engine event; fatal, closed or 300 s of silence end the wait.
@@ -889,7 +1035,8 @@ impl Shared {
                     let draft = lines::draft_fields(&[(Some(&turn), Some(&event))]);
                     let load = lines::load_fields(&[&turn]);
                     let text = lines::turn_line(summary.as_ref(), &event, draft.as_ref(), Some(&load));
-                    if let Some(decode) = lines::final_decode_line(&text, &turn) {
+                    let active = self.active_count.load(Ordering::Relaxed) as i64;
+                    if let Some(decode) = lines::final_decode_or_progress(&text, &turn, active) {
                         job.turn_set("decode_final", Value::Bool(true));
                         self.emit(&decode);
                     }
@@ -901,6 +1048,7 @@ impl Shared {
                 if enabled {
                     event.insert("crucible_metrics".into(), summary.map(Value::Dict).unwrap_or(Value::Null));
                 }
+                self.prom.note_done(&event);
             }
             _ => {}
         }
@@ -933,9 +1081,12 @@ pub fn error_event(text: &str) -> Value {
 pub struct SubmitOptions {
     pub cache_prefix_tokens: Option<Value>,
     pub shared_prefix_tokens: Option<Value>,
+    pub cache_breakpoints: Option<Value>,
     pub log_turn: bool,
     pub image_offsets: Vec<Value>,
     pub after: Option<Arc<SchedJob>>,
+    /// The leader of the n > 1 request whose sibling this job is.
+    pub fork_of: Option<Arc<SchedJob>>,
     pub think_cap: Option<i64>,
     pub client_request_id: Option<Value>,
     pub constraint_from: Option<Value>,
@@ -946,6 +1097,7 @@ pub struct SubmitOptions {
     pub tool_end_id: Option<Option<i64>>,
     pub tool_start_ids: Option<Option<Vec<i64>>>,
     pub tool_end_ids: Option<Option<Vec<i64>>>,
+    pub thinking_dry: Option<Value>,
 }
 
 impl SubmitOptions {
@@ -963,6 +1115,7 @@ impl SubmitOptions {
         SubmitOptions {
             cache_prefix_tokens: some("cache_prefix_tokens"),
             shared_prefix_tokens: some("shared_prefix_tokens"),
+            cache_breakpoints: some("cache_breakpoints"),
             log_turn: options.get("log_turn").is_none_or(Value::truthy),
             image_offsets: options
                 .get("image_offsets")
@@ -970,6 +1123,7 @@ impl SubmitOptions {
                 .map(<[Value]>::to_vec)
                 .unwrap_or_default(),
             after: None,
+            fork_of: None,
             think_cap: int_of(options.get("think_cap")),
             client_request_id: some("client_request_id"),
             constraint_from: some("constraint_from"),
@@ -979,6 +1133,7 @@ impl SubmitOptions {
             tool_end_id: options.get("tool_end_id").map(|v| int_of(Some(v))),
             tool_start_ids: options.get("tool_start_ids").map(seq_of),
             tool_end_ids: options.get("tool_end_ids").map(seq_of),
+            thinking_dry: some("thinking_dry"),
         }
     }
 }
@@ -1013,20 +1168,20 @@ const MAX_TOOL_DELIMITER_TOKENS: usize = 16;
 
 /// Tekken v15 can emit an answer or a tool call directly after [/INST] or [/TOOL_RESULTS].
 fn optional_think_start(config: &EngineConfig, prompt: &[i64]) -> Option<i64> {
-    (config.model.arch == "nemochonk" && matches!(prompt.last(), Some(4 | 8)))
-        .then_some(i64::from(crucible_chat::nemochonk::THINK))
+    config.policy().optional_think_start(prompt.last().copied())
 }
 
 /// Replay only committed output in the actual continuation prompt, after any canonicalization.
 /// The close token itself is the first row with native routing. Ignore tool tags before that token.
 fn resume_phases(
     request: &Request,
+    phase_prompt: Option<i64>,
     ids: &[i64],
     end: i64,
     config: &EngineConfig,
     policy: &mut Dict,
 ) -> Result<(), ApiError> {
-    let Some(prompt) = request.phase_prompt else { return Ok(()) };
+    let Some(prompt) = phase_prompt else { return Ok(()) };
     let Some(generated) = usize::try_from(prompt).ok().and_then(|n| ids.get(n..)) else {
         return Err(ApiError::new("The original prompt exceeds the continuation length."));
     };
@@ -1035,7 +1190,7 @@ fn resume_phases(
     if crate::response::should_split_thinking(request.is_chat(), request.enable_thinking, glm) {
         let start = optional_think_start(config, &ids[..prompt as usize]);
         if let Some((index, tail)) = super::payload::thinking_boundary(generated, start, end) {
-            if request.think_moe_top_k.is_some() {
+            if request.think_moe_top_k.is_some() || config.router_bias_ready {
                 policy.insert("think_moe_end".into(), Value::Int(prompt + index as i64));
             }
             output = tail;
@@ -1059,16 +1214,42 @@ fn phase_fields(
     if request.think_moe_alpha_norm && request.think_moe_top_k.is_none() {
         return Err(ApiError::param("think_moe_alpha_norm requires think_moe_top_k.", "think_moe_alpha_norm"));
     }
-    if !request.phased() {
-        return Ok((config.markers, None));
-    }
     let marker = |explicit: Option<Option<i64>>, index: usize| {
         explicit.unwrap_or(Some(config.markers[index])).filter(|id| (0..config.model.vocab).contains(id))
     };
     let end = marker(options.think_end_id, 0);
+    let want_thinking_dry = thinking
+        && options.thinking_dry.is_some()
+        && config.thinking_dry_ready
+        && config.output_sampling_ready
+        && request.top_logprobs == 0
+        && end.is_some();
+    let engine_phased = config.router_bias_ready || config.route_dump_ready;
+    if !request.phased() && !engine_phased && !want_thinking_dry {
+        return Ok((config.markers, None));
+    }
+    let effective_phase_prompt = request.phase_prompt.or_else(|| {
+        config
+            .router_bias_ready
+            .then(|| {
+                options
+                    .after
+                    .as_ref()
+                    .map(|prev| int_of(prev.payload.fields.get("think_moe_start")).unwrap_or_else(|| prev.ids_len()))
+            })
+            .flatten()
+    });
     let mut markers = config.markers;
     let mut tool_seqs: Option<(Vec<i64>, Vec<i64>)> = None;
     markers[0] = end.unwrap_or(-1);
+    if want_thinking_dry {
+        if let Some(dry) = &options.thinking_dry {
+            policy.insert("thinking_dry".into(), dry.clone());
+        }
+        if let Some(prompt) = request.penalty_prompt.or(effective_phase_prompt) {
+            policy.insert("penalty_prompt".into(), Value::Int(prompt));
+        }
+    }
     if let Some(output) = &request.output_sampling {
         if !config.output_sampling_ready {
             return Err(ApiError::param("This engine does not support output_sampling.", "output_sampling")
@@ -1166,17 +1347,37 @@ fn phase_fields(
             "output_sampling"
         } else if request.tool_sampling.is_some() {
             "tool_sampling"
-        } else {
+        } else if request.think_moe_top_k.is_some() {
             "think_moe_top_k"
+        } else if config.router_bias_ready {
+            "router_bias"
+        } else {
+            "route_dump"
         };
         return Err(ApiError::param(format!("This model has no think-end token for {field}."), field));
     }
     if !thinking {
-        resume_phases(request, ids, markers[0], config, policy)?;
-    } else if config.model.arch == "nemochonk" {
-        // Nano also needs the original boundary for phase routing when penalties are neutral.
-        if let Some(prompt) = request.phase_prompt {
-            policy.insert("penalty_prompt".into(), Value::Int(prompt));
+        resume_phases(request, effective_phase_prompt, ids, markers[0], config, policy)?;
+        if request.think_moe_top_k.is_none()
+            && config.router_bias_ready
+            && config.think_moe_start_ready
+            && policy.contains_key("think_moe_end")
+        {
+            if let Some(prompt) = effective_phase_prompt {
+                policy.insert("think_moe_start".into(), Value::Int(prompt));
+            }
+        }
+    } else {
+        if request.think_moe_top_k.is_none() && config.router_bias_ready && config.think_moe_start_ready {
+            if let Some(prompt) = effective_phase_prompt {
+                policy.insert("think_moe_start".into(), Value::Int(prompt));
+            }
+        }
+        if config.policy().penalty_prompt_when_thinking {
+            // Nano also needs the original boundary for phase routing when penalties are neutral.
+            if let Some(prompt) = effective_phase_prompt {
+                policy.insert("penalty_prompt".into(), Value::Int(prompt));
+            }
         }
     }
     Ok((markers, tool_seqs))
@@ -1256,6 +1457,15 @@ pub fn build_job(
     if let Some(shared_prefix) = options.shared_prefix_tokens.as_ref().filter(|v| v.truthy()) {
         policy.insert("shared_prefix_tokens".into(), shared_prefix.clone());
     }
+    if config.cache_breakpoints_op && request.cache_control != "bypass" {
+        if let Some(bps) = options
+            .cache_breakpoints
+            .as_ref()
+            .filter(|v| v.as_list().is_some_and(|list| !list.is_empty()))
+        {
+            policy.insert("cache_breakpoints".into(), bps.clone());
+        }
+    }
     if config.draft_detail && speculates {
         policy.insert("draft_detail".into(), Value::Int(1));
     }
@@ -1272,12 +1482,20 @@ pub fn build_job(
         policy.insert("cache_tail".into(), Value::str("guard"));
     }
     let think_open = request.in_thinking.unwrap_or_else(|| {
-        options.after.is_none() && crate::response::opens_thinking(request, config.markers == GLM5NEXT_MARKER_IDS)
+        options.after.is_none()
+            && crate::response::opens_thinking(
+                request,
+                config.markers == GLM5NEXT_MARKER_IDS || config.policy().think_open_from_model,
+            )
     });
     let (markers, tool_seqs) = phase_fields(&config, request, options, ids, think_open, &mut policy)?;
     let mut pixels = None;
     if !request.images.is_empty() {
-        let files = shared.pixels.write(&request.images)?;
+        // The choices of one request have the same images.
+        let files = match options.fork_of.as_ref().and_then(|leader| leader.pixels.as_ref()?.share()) {
+            Some(files) => files,
+            None => shared.pixels.write(&request.images)?,
+        };
         let paths = files.paths();
         if options.image_offsets.len() != request.images.len() || paths.len() != request.images.len() {
             files.remove();
@@ -1337,6 +1555,9 @@ pub fn build_job(
             "min_p" => request.min_p, "seed" => request.seed, "cache_control" => &request.cache_control,
             "cache_prefix_tokens" => options.cache_prefix_tokens.clone().unwrap_or(Value::Int(0)),
         };
+        if let Some(cap) = options.think_cap.filter(|cap| config.append_op && !bounded && (1..request.max_tokens).contains(cap)) {
+            payload.insert("pause_at".into(), Value::Int(cap));
+        }
         payload.extend(policy);
         payload.extend(scoring);
         payload.extend(engine_penalties(request));
@@ -1420,6 +1641,7 @@ pub fn build_job(
             markers,
             tool_seqs,
             native_think_prefill: config.think_moe_start_ready,
+            fork_of: options.fork_of.as_ref().map(Arc::downgrade),
         },
         payload.prompt,
     );
@@ -1428,30 +1650,11 @@ pub fn build_job(
 
 /// server/backend.py: the end of EngineBackend.submit: queue the job and own it, or refuse with 503.
 pub(super) fn enqueue(shared: &Shared, job: &Arc<SchedJob>, reservation: Option<Reservation<'_>>) -> SchedResult<()> {
-    let publish = || {
-        let mut owned = lock(&shared.owned);
-        if shared.closed.is_set() || shared.fatal().is_some() {
-            return Err(SchedError::Api(ApiError::status("The engine is not available. Check its stderr log.", 503)));
-        }
-        if shared.jobs.put_nowait(job.clone()).is_err() {
-            return Err(SchedError::Api(ApiError::status("The request queue is full. Try again later.", 503)));
-        }
-        owned.insert(job.key(), job.clone());
-        shared.outstanding.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    };
-    let result = match reservation {
+    let publish = || shared.own(job, || shared.jobs.put_nowait(job.clone()).is_ok());
+    match reservation {
         Some(slot) => slot.publish(publish),
         None => publish(),
-    };
-    if let Err(error) = result {
-        if let Some(p) = &job.pixels {
-            p.remove();
-        }
-        return Err(error);
     }
-    shared.remember(job);
-    Ok(())
 }
 
 /// batch_submit on a Shared without an engine (the unit tests of the admission checks).
@@ -1873,5 +2076,48 @@ mod tests {
         for falsy in ["", "   ", "0", "false", "FALSE", "no", "off", "disabled", "2", "invalid"] {
             assert!(!log_prefix_cache_enabled(false, Some(falsy)), "{falsy}");
         }
+    }
+
+    #[test]
+    fn build_job_gates_cache_breakpoints_on_ready_cap_and_bypass() {
+        let make_shared = |cap: bool| {
+            Shared::new(
+                EngineConfig { cache_breakpoints_op: cap, ..EngineConfig::default() },
+                Arc::new(super::super::clock::SystemClock),
+                Arc::new(super::super::lines::CaptureSink::default()),
+            )
+        };
+        let mut req = Request::new("chat", "crucible", 16, 0);
+        let mut opts = SubmitOptions {
+            cache_breakpoints: Some(Value::List(vec![Value::Int(128), Value::Int(256)])),
+            ..SubmitOptions::default()
+        };
+
+        // Capability advertised + cache_control=auto -> emits cache_breakpoints.
+        let job_on = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
+        let bps = job_on.payload.get("cache_breakpoints").and_then(Value::as_list).expect("cache_breakpoints present");
+        let vals: Vec<i64> = bps
+            .iter()
+            .filter_map(|v| match v {
+                Value::Int(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vals, vec![128, 256]);
+
+        // Capability NOT advertised -> omitted (backward compatible with older engines).
+        let job_off = build_job(&make_shared(false), &[1, 2, 3], &req, &opts).unwrap();
+        assert!(job_off.payload.get("cache_breakpoints").is_none());
+
+        // cache_control=bypass -> omitted even when capability is advertised.
+        req.cache_control = "bypass".into();
+        let job_bypass = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
+        assert!(job_bypass.payload.get("cache_breakpoints").is_none());
+
+        // Empty breakpoints list -> omitted even when capability is advertised.
+        req.cache_control = "auto".into();
+        opts.cache_breakpoints = Some(Value::List(Vec::new()));
+        let job_empty = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
+        assert!(job_empty.payload.get("cache_breakpoints").is_none());
     }
 }

@@ -47,6 +47,12 @@ static int Argmax(const std::vector<float>& logits, size_t off, size_t n) {
   return best;
 }
 
+// The synthetic confidence head is untrained. Limit 0 verifies every draft, so these tests exercise the verify pass.
+static std::unique_ptr<crucible::ffi::SessionBackend> KeepAllDrafts(std::unique_ptr<crucible::ffi::SessionBackend> s) {
+  dynamic_cast<crucible::ffi::deepseekv41::DeepseekV41Session&>(*s).SetDraftConfidenceForTest(0.0f);
+  return s;
+}
+
 static void RunRollbackCase(const std::string& ckpt_dir, const char* label) {
   const DeepseekV41Config cfg = LoadDeepseekV41Config(ckpt_dir);
 
@@ -154,7 +160,7 @@ static void RunRollbackCase(const std::string& ckpt_dir, const char* label) {
   crucible::ffi::deepseekv41::DeepseekV41HostEngine eng(lc);
   crucible::ffi::SessionConfig sc;
   sc.slots = 2;
-  auto sess = eng.CreateSession(sc);
+  auto sess = KeepAllDrafts(eng.CreateSession(sc));
 
   crucible::ffi::OpenRequest req;
   req.ids = {5, 11, 19, 23, 29, 31, 37, 41, 43, 47};
@@ -207,6 +213,7 @@ static void RunPhaseCase(const std::string& ckpt_dir) {
   auto model = std::make_shared<DeepseekV41CpuModel>(std::move(hw), 64);
   auto dspark = std::make_shared<DeepseekV41DsparkCpuModel>(*model, std::move(dw));
   crucible::ffi::deepseekv41::DeepseekV41HostSession session(cfg, model, dspark, 64, {}, 8);
+  session.SetDraftConfidenceForTest(0.0f);
   crucible::ffi::OpenRequest req;
   req.ids = {5, 6, 7, 8};
   req.max_tokens = 11;
@@ -275,6 +282,56 @@ static void RunPhaseCase(const std::string& ckpt_dir) {
   }
 }
 
+// Confidence weights of zero give each draft a confidence of exactly 0.5. A limit at that value keeps the drafts and
+// a limit above it cuts all of them. The tokens do not depend on the limit.
+static void RunConfidenceLimitCase(const std::string& ckpt_dir) {
+  auto hw = LoadDeepseekV41HostCheckpoint(ckpt_dir);
+  const auto cfg = hw.cfg;
+  auto dw = LoadHostDsparkWeightsFromDir(ckpt_dir, cfg);
+  std::fill(dw.confidence_proj.weight_f32.begin(), dw.confidence_proj.weight_f32.end(), 0.0f);
+  auto model = std::make_shared<DeepseekV41CpuModel>(std::move(hw), 64);
+  auto dspark = std::make_shared<DeepseekV41DsparkCpuModel>(*model, std::move(dw));
+  crucible::ffi::OpenRequest req;
+  req.ids = {5, 6, 7, 8};
+  req.max_tokens = 10;
+  req.default_stop = false;
+  req.spec = 5;
+  auto run = [&](float limit, bool batch, int64_t& proposed) {
+    crucible::ffi::SessionConfig sc;
+    sc.slots = batch ? 2 : 1;
+    crucible::ffi::deepseekv41::DeepseekV41HostSession session(cfg, model, dspark, 64, sc, 8);
+    session.SetDraftConfidenceForTest(limit);
+    session.Open(1, req);
+    // One request takes the single-request path, so the batch case needs a second one.
+    if (batch) session.Open(2, req);
+    std::vector<int> tokens;
+    bool done = false;
+    proposed = 0;
+    for (int step = 0; step < req.max_tokens && !done; ++step) {
+      const auto events = step == 0 ? session.Prefill(1, {}, 0, {})
+                          : batch   ? session.VerifyStep({1, 2})
+                                    : session.SpecStep(1);
+      if (step == 0 && batch) session.Prefill(2, {}, 0, {});
+      for (const auto& e : events) {
+        if (e.request_id != 1) continue;
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) tokens.push_back(e.token);
+        if (e.kind == CRUCIBLE_EVENT_DONE) {
+          done = true;
+          proposed = e.has_draft ? e.draft_proposed : 0;
+        }
+      }
+    }
+    CHECK(done);
+    return tokens;
+  };
+  for (bool batch : {false, true}) {
+    int64_t kept = 0, cut = 0;
+    CHECK(run(0.5f, batch, kept) == run(0.51f, batch, cut));
+    CHECK(kept > 0);
+    CHECK(cut == 0);
+  }
+}
+
 // Verify dynamic thinking-only MoE routing (think_moe_top_k + Eq. 4 alpha_norm):
 // 1. Stock k == native_k (both alpha_norm=false and true) is 0-ULP bit-identical to default route.
 // 2. Varying k in {1, 2, 4, 8} with alpha_norm=false vs true changes hidden states cleanly and matches CPU ref.
@@ -320,6 +377,7 @@ static void RunThinkMoeRouteCase(const std::string& ckpt_dir) {
   // then assert: (a) spec=0 and spec=5 match bit-for-bit across </think>; (b) Output phase tokens after </think>
   // switch back to native k=2; (c) continuation replay with think_moe_end matches unbroken run bit-for-bit!
   crucible::ffi::deepseekv41::DeepseekV41HostSession session(cfg, model, dspark, 128, {}, 4);
+  session.SetDraftConfidenceForTest(0.0f);
   auto run_sess = [&](const crucible::ffi::OpenRequest& req, bool verify) {
     session.Open(1, req);
     std::vector<int> toks;
@@ -413,6 +471,7 @@ static void RunMultiTokenToolCase(const std::string& ckpt_dir) {
 
   auto run_sess = [&](const crucible::ffi::OpenRequest& req, bool use_spec) -> std::vector<int> {
     crucible::ffi::deepseekv41::DeepseekV41HostSession sess(cfg, model, dspark, 64, sc, 16);
+    sess.SetDraftConfidenceForTest(0.0f);
     CHECK(sess.Open(1, req).size() == 1u);
     std::vector<int> tokens;
     auto push = [&](const crucible::ffi::Events& evs) {
@@ -587,7 +646,7 @@ static void RunLogprobsAndConstraintCase(const std::string& ckpt_dir) {
     const std::vector<float> raw_logits = ref_model.Forward(prompt, ref_st, false);
     const auto expected_lp = crucible::TopLogprobs(raw_logits, 10);
 
-    auto sess = eng->CreateSession(sc);
+    auto sess = KeepAllDrafts(eng->CreateSession(sc));
     crucible::ffi::OpenRequest req;
     req.ids = prompt;
     req.max_tokens = 1;
@@ -628,7 +687,7 @@ static void RunLogprobsAndConstraintCase(const std::string& ckpt_dir) {
 
   auto run_constrained = [&](const crucible::ffi::OpenRequest& req, bool use_spec,
                              std::optional<crucible::ConstraintCounts>& out_counts) {
-    auto sess = eng->CreateSession(sc);
+    auto sess = KeepAllDrafts(eng->CreateSession(sc));
     CHECK(open_wait(*sess, 1, req).size() == 1u);
     std::vector<int> toks;
     bool done = false;
@@ -716,7 +775,7 @@ static void RunLogprobsAndConstraintCase(const std::string& ckpt_dir) {
     CHECK(first_s == "t" || first_s == "f" || first_s == " " || first_s == "\n");
 
     // Broken JSON prefix must be refused with constraint_replay.
-    auto bad_sess = eng->CreateSession(sc);
+    auto bad_sess = KeepAllDrafts(eng->CreateSession(sc));
     crucible::ffi::OpenRequest bad = req;
     bad.ids = {11, 23};
     bad.constraint_from = 2;
@@ -794,7 +853,57 @@ static void RunLogprobsAndConstraintCase(const std::string& ckpt_dir) {
   }
 }
 
+// #297: the kv_pool_release op of the serve loop.
+static void RunKvPoolReleaseOpCase(const std::string& ckpt_dir) {
+  using namespace crucible::ffi;
+  struct Session final : SessionBackend {
+    bool poisoned = false;
+    SessionInfo Info() const override { return {1, 64, 32}; }
+    bool Poisoned() const override { return poisoned; }
+    Events Open(uint64_t, const OpenRequest&) override { return {}; }
+    Events Prefill(uint64_t, const std::vector<uint64_t>&, int, const PartCallback&) override { return {}; }
+    Events Step(const std::vector<uint64_t>&) override { return {}; }
+    Events VerifyStep(const std::vector<uint64_t>&) override { return {}; }
+    Events SpecStep(uint64_t) override { return {}; }
+    void Settle() override {}
+    void Close(uint64_t) override {}
+    std::string KvPoolReleaseJson(uint32_t target) override {
+      if (target == 256) poisoned = true;
+      return poisoned ? std::string{} : R"({"target_segments":)" + std::to_string(target) + "}";
+    }
+  };
+  struct Engine final : EngineBackend {
+    EngineInfo Info() const override { return {256, 64, 32, 1, 2, 64}; }
+    std::unique_ptr<SessionBackend> CreateSession(const SessionConfig&) override { return std::make_unique<Session>(); }
+    void CopyLogits(int, int, float*) override {}
+    int LogitRows() const override { return 0; }
+  };
+  ServeConfig sv;
+  sv.checkpoint = ckpt_dir;
+  sv.args = {"--ctx", "64", "--streams", "1", "--prefill", "32"};
+  std::vector<std::string> lines;
+  deepseekv41::DeepseekV41HostServe serve(
+      sv, [&](std::string_view line) { lines.emplace_back(line); },
+      [](const LoadConfig&, bool) { return std::make_unique<Engine>(); });
+  lines.clear();
+  CHECK(!serve.Command(R"({"op":"kv_pool_release","target_segments":2})"));
+  CHECK(lines.size() == 2 && lines[0] == R"({"event":"kv_pool_release","data":{"target_segments":2}})");
+  CHECK(lines[1].find(R"("event":"batch_end","op":"kv_pool_release")") != std::string::npos);
+  for (const char* bad : {R"({"op":"kv_pool_release"})", R"({"op":"kv_pool_release","target_segments":257})",
+                          R"({"op":"kv_pool_release","target_segments":2,"request_id":1})"}) {
+    lines.clear();
+    CHECK(!serve.Command(bad));
+    CHECK(lines.size() == 2 && lines[0].find(R"("event":"error")") != std::string::npos);
+  }
+  // A release on a poisoned session ends the loop.
+  lines.clear();
+  CHECK(serve.Command(R"({"op":"kv_pool_release","target_segments":256})") == 1);
+  CHECK(lines.size() == 2 && lines[0].find(R"("supported":false)") != std::string::npos);
+  CHECK(serve.Finish() == 1);
+}
+
 int main() {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_dspark_" + std::to_string(::getpid()));
   fs::remove_all(base);
 
@@ -807,9 +916,11 @@ int main() {
     test_util::BuildSyntheticCheckpoint(base / "dense", opt);
     RunRollbackCase((base / "dense").string(), "dense");
     RunPhaseCase((base / "dense").string());
+    RunConfidenceLimitCase((base / "dense").string());
     RunThinkMoeRouteCase((base / "dense").string());
     RunMultiTokenToolCase((base / "dense").string());
     RunLogprobsAndConstraintCase((base / "dense").string());
+    RunKvPoolReleaseOpCase((base / "dense").string());
   }
 
   // Test 2: EXL3 mul1 checkpoint (K=1.5/2/4/5/6 + wo_a.slice.{0,1}) with DSpark + Engram.

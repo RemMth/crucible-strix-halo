@@ -1372,6 +1372,91 @@ void TestColdTailShrinkPolicy() {
   pool.CheckInvariants();
 }
 
+// #297: idle contraction can evict a cold page only after no request used it for cold_max_idle_seconds.
+void TestColdMaxIdle() {
+  const auto old_prefix = MakeTokens(1, 2 * kKvPageTokens), used_prefix = MakeTokens(800, 2 * kKvPageTokens);
+  for (const double limit : {0.0, 600.0}) {
+    KvPagePoolConfig cfg;
+    cfg.pages_per_segment = 2;
+    cfg.min_segments = 1;
+    cfg.initial_segments = cfg.max_segments = 5;
+    cfg.cold_max_idle_seconds = limit;
+    KvPagePool pool(cfg);
+    const auto at = [](double s) { return PoolClock{s, 1, 45.0}; };
+    CHECK(pool.OpenSequence(1, kLocalTenant, used_prefix, {}, at(0), 1));
+    CHECK(pool.OpenSequence(2, kLocalTenant, old_prefix, {}, at(0), 2));
+    pool.ExpireColdPages(0);
+    CHECK(pool.ReleaseSequence(1, true) && pool.ReleaseSequence(2, true));
+    pool.ExpireColdPages(100);  // The age starts here.
+    pool.ExpireColdPages(699);
+    CHECK(pool.ExpiredColdPages() == 0);
+    // A new use restarts the age of its pages. The limit is inclusive.
+    CHECK(pool.OpenSequence(3, kLocalTenant, used_prefix, {}, at(699), 3));
+    CHECK(pool.ReleaseSequence(3, true));
+    pool.ExpireColdPages(700);
+    pool.CheckInvariants();
+    CHECK(pool.ExpiredColdPages() == (limit > 0.0 ? 2u : 0u));
+    // Expired pages stay cached, and a hit makes them current again.
+    CHECK(pool.PlanPrefix(kLocalTenant, old_prefix).matched_nodes.size() == 2);
+    CHECK(pool.OpenSequence(4, kLocalTenant, old_prefix, {}, at(701), 4));
+    CHECK(pool.ExpiredColdPages() == 0);
+    CHECK(pool.ReleaseSequence(4, true));
+    pool.ExpireColdPages(702);
+    pool.ExpireColdPages(1300);  // used_prefix is 600 s old, old_prefix 598 s.
+    CHECK(pool.ExpiredColdPages() == (limit > 0.0 ? 2u : 0u));
+
+    // The empty tail segments go first. Then the tail holds old_prefix, which is not expired yet.
+    const auto shrink = [&](double s) {
+      const auto r = pool.BeginShrinkTailSegment(at(s), false, ShrinkReason::Idle);
+      CHECK(!r.started || pool.FinalizeShrinkTailSegment(r.segment_id));
+      return r.started;
+    };
+    while (shrink(1300)) {}
+    CHECK(pool.Stats().cold_evictions == 0);
+    CHECK(pool.AllocatedSegments() >= 2);
+    pool.ExpireColdPages(1302);
+    while (shrink(1302)) {}
+    pool.CheckInvariants();
+    CHECK(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 4u));
+    // The pages in the remaining segment stay cached.
+    CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+    CHECK(pool.Counts().cold_cached_pages == (limit > 0.0 ? 2u : 4u));
+    CHECK(pool.PlanPrefix(kLocalTenant, used_prefix).matched_nodes.size() == 2);
+  }
+}
+
+// #297: a reload from disk uses the whole prefix, also when no request opens after it. An expired ancestor must not
+// take the new page with it. With no free page, the reload also pins and releases the parent.
+void TestColdMaxIdleReload() {
+  const auto prefix = MakeTokens(1, 3 * kKvPageTokens);
+  const std::span<const int32_t> tokens(prefix);
+  for (const bool full : {false, true}) {
+    KvPagePoolConfig cfg;
+    cfg.pages_per_segment = 2;
+    cfg.min_segments = 1;
+    cfg.initial_segments = cfg.max_segments = 2;
+    cfg.cold_max_idle_seconds = 600.0;
+    KvPagePool pool(cfg);
+    const auto at = [](double s) { return PoolClock{s, 1, 45.0}; };
+    CHECK(pool.OpenSequence(1, kLocalTenant, tokens.first(2 * kKvPageTokens), {}, at(0), 1));
+    if (full) CHECK(pool.OpenSequence(2, kLocalTenant, MakeTokens(800, 2 * kKvPageTokens), {}, at(0), 2));
+    CHECK(pool.ReleaseSequence(1, true));
+    if (full) CHECK(pool.ReleaseSequence(2, true));
+    pool.ExpireColdPages(1);
+    pool.ExpireColdPages(601);
+    CHECK(pool.ExpiredColdPages() == (full ? 4u : 2u));
+    int32_t pid = kInvalidPageId;
+    CHECK(pool.ReloadColdPage(kLocalTenant, tokens, {}, at(601), pid));
+    pool.CheckInvariants();
+    pool.ExpireColdPages(603);
+    CHECK(pool.ExpiredColdPages() == (full ? 1u : 0u));
+    CHECK(pool.PlanPrefix(kLocalTenant, tokens).matched_nodes.size() == 3);
+    pool.ExpireColdPages(1203);
+    pool.CheckInvariants();
+    CHECK(pool.ExpiredColdPages() == pool.Counts().cold_cached_pages);
+  }
+}
+
 void TestDynamicSegmentExpandShrinkAndRelocation() {
   static_assert(kKvDefaultPagesPerSegment == 1024);
   static_assert(kKvMaxSegments == 256);
@@ -1521,9 +1606,10 @@ void TestDynamicSegmentExpandShrinkAndRelocation() {
 }
 
 // 14. Randomized dynamic segment expand/shrink + relocation + LIFO preemption fuzzer (20,000 steps).
-void TestDynamicSegmentRandomizedFuzzer() {
+void TestDynamicSegmentRandomizedFuzzer(double cold_max_idle_seconds) {
   std::mt19937_64 rng(0xD7A41C5E9ULL);
   KvPagePoolConfig cfg;
+  cfg.cold_max_idle_seconds = cold_max_idle_seconds;
   cfg.pages_per_segment = 4;
   cfg.min_segments = 2;
   cfg.initial_segments = 2;
@@ -1547,6 +1633,7 @@ void TestDynamicSegmentRandomizedFuzzer() {
   for (int step = 0; step < 20000; ++step) {
     PoolClock clk{static_cast<double>(step) * 0.05, 20261218 + static_cast<uint64_t>(step / 5000),
                   (step % 17 == 0) ? 74.5 : 46.0};
+    pool.ExpireColdPages(clk.now_s);
     const uint32_t op = static_cast<uint32_t>(rng() % 100);
     if (op < 12 && pool.CanExpandSegment()) {
       auto seg = pool.ExpandSegment();
@@ -1558,13 +1645,17 @@ void TestDynamicSegmentRandomizedFuzzer() {
         if (pool.FinalizeShrinkTailSegment(*ret)) ++shrinks;
       } else if (pool.CanShrinkTailSegment()) {
         const auto before = pool.Stats();
+        const uint32_t expired = pool.ExpiredColdPages();
         const auto reason = op < 16 ? ShrinkReason::Idle : op < 20 ? ShrinkReason::Pressure : ShrinkReason::Manual;
         const bool spill = (rng() % 2) == 0 && reason == ShrinkReason::Manual;
         auto sr = pool.BeginShrinkTailSegment(clk, spill, reason);
         const auto evicted = pool.Stats().cold_evictions - before.cold_evictions;
         CHECK(sr.cold_pages_evicted == evicted);
-        CHECK(reason != ShrinkReason::Idle || evicted == 0);
-        CHECK(pool.Stats().idle_shrink_evicted_pages == 0);
+        CHECK(reason != ShrinkReason::Idle || evicted == 0 || cold_max_idle_seconds > 0.0);
+        CHECK(pool.Stats().idle_shrink_evicted_pages - before.idle_shrink_evicted_pages ==
+              (reason == ShrinkReason::Idle ? evicted : 0));
+        // Idle contraction evicts expired pages only, also descendants outside the tail.
+        if (reason == ShrinkReason::Idle) CHECK(expired - pool.ExpiredColdPages() == evicted);
         CHECK(pool.Stats().pressure_shrink_evicted_pages - before.pressure_shrink_evicted_pages ==
               (reason == ShrinkReason::Pressure ? evicted : 0));
         if (sr.started) {
@@ -1708,6 +1799,67 @@ static void TestInterleavedCheckpointAccounting() {
   }
 }
 
+// An engine writes decode rows into the bound tail page before it commits them, so a fork needs its own tail.
+static void TestForkMakeTailPrivate() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 4;
+  cfg.spill.daily_write_cap_bytes = 0;
+  KvPagePool pool(cfg);
+  const PoolClock clk{1.0, 1, 45.0};
+  const auto prompt = MakeTokens(10, 70);  // 1 full page and 6 tail rows
+  CHECK(pool.OpenSequence(1, kLocalTenant, prompt, {}, clk, 1));
+  const int32_t* const donor = pool.GetPageTableView(1).page_ids;
+  const std::array<int32_t, 2> donor_pages{donor[0], donor[1]};
+
+  CHECK(!pool.MakeTailPrivate(9, clk).ok);
+  // The only owner of a tail keeps it.
+  const auto own = pool.MakeTailPrivate(1, clk);
+  CHECK(own.ok && !own.cow_copy.has_value());
+
+  CHECK(pool.ForkSequence(1, 2, 2));
+  const uint64_t generation = pool.GetPageTableView(2).mapping_generation;
+  const auto first = pool.MakeTailPrivate(2, clk);
+  CHECK(first.ok && first.cow_copy.has_value());
+  const auto child = pool.GetPageTableView(2);
+  CHECK((*first.cow_copy == CowCopyDesc{donor_pages[1], child.page_ids[1], 6}));
+  CHECK(child.page_ids[0] == donor_pages[0] && child.page_ids[1] != donor_pages[1]);
+  CHECK(child.mapping_generation != generation);
+  CHECK(pool.GetPageActiveRef(donor_pages[0]) == 2);
+  CHECK(pool.GetPageActiveRef(donor_pages[1]) == 1);
+  CHECK(pool.GetPageActiveRef(child.page_ids[1]) == 1);
+  CHECK(pool.Stats().cow_copies == 1);
+  CHECK(!pool.MakeTailPrivate(2, clk).cow_copy.has_value());
+  pool.CheckInvariants();
+
+  // A full pool refuses and keeps the shared tail. The caller then releases the fork.
+  CHECK(pool.ForkSequence(1, 3, 3) && pool.MakeTailPrivate(3, clk).ok);
+  CHECK(pool.ForkSequence(1, 4, 4));
+  CHECK(!pool.MakeTailPrivate(4, clk).ok);
+  CHECK(pool.GetPageTableView(4).page_ids[1] == donor_pages[1]);
+  pool.CheckInvariants();
+  CHECK(pool.ReleaseSequence(4, false));
+  CHECK(pool.GetPageActiveRef(donor_pages[1]) == 1);
+
+  // The donor goes first. Each child then appends its own tokens with no further copy.
+  CHECK(pool.ReleaseSequence(1, true));
+  for (uint64_t id : {2u, 3u}) {
+    const int32_t token[1] = {int32_t(9000 + id)};
+    const auto grown = pool.AppendTokens(id, token, clk);
+    CHECK(grown.status == GrowStatus::Ok && grown.cow_copies == 0);
+  }
+  CHECK(pool.GetPageActiveRef(donor_pages[0]) == 2);
+  pool.CheckInvariants();
+
+  // A prompt that ends on a page boundary has no tail.
+  KvPagePool aligned(cfg);
+  CHECK(aligned.OpenSequence(1, kLocalTenant, MakeTokens(1, 128), {}, clk, 1));
+  CHECK(aligned.ForkSequence(1, 2, 2));
+  const auto none = aligned.MakeTailPrivate(2, clk);
+  CHECK(none.ok && !none.cow_copy.has_value());
+  CHECK(aligned.Counts().active_unique_pages == 2);
+  aligned.CheckInvariants();
+}
+
 static void TestCheckpointHeadroom() {
   SpillBudget budget;
   std::vector<SpillTicket> pages(256);
@@ -1743,8 +1895,12 @@ int main() {
   TestIncrementalColdReload();
   TestDeferredCanonicalizationAndAuxiliarySpillBudget();
   TestColdTailShrinkPolicy();
+  TestColdMaxIdle();
+  TestColdMaxIdleReload();
   TestDynamicSegmentExpandShrinkAndRelocation();
-  TestDynamicSegmentRandomizedFuzzer();
-  std::printf("PASS kv_page_pool_test all 19 suites\n");
+  TestDynamicSegmentRandomizedFuzzer(0.0);
+  TestDynamicSegmentRandomizedFuzzer(2.0);
+  TestForkMakeTailPrivate();
+  std::printf("PASS kv_page_pool_test all 22 suites\n");
   return 0;
 }

@@ -489,12 +489,8 @@ Dsv41Fp4ActQuantKernel(float* __restrict__ x, int total_elems, int block_size, i
 // 1. RMSNorm (rms_norm_eps = 1e-20)
 // ---------------------------------------------------------------------------
 
-__global__ void __launch_bounds__(256)
-Dsv41RmsNormKernel(const float* x, const float* __restrict__ w, int rows, int dim, float eps,
-                   int round_bf16, float* out) {
-  const int row = static_cast<int>(blockIdx.x);
-  if (row >= rows) return;
-  __shared__ float s_red[8];
+__device__ __forceinline__ void Dsv41RmsNormRow(const float* x, const float* w, int row, int dim, float eps,
+                                                int round_bf16, float* out, float* s_red) {
   const float* xr = x + static_cast<size_t>(row) * static_cast<size_t>(dim);
   float* yr = out + static_cast<size_t>(row) * static_cast<size_t>(dim);
   float sq = 0.0f;
@@ -508,6 +504,25 @@ Dsv41RmsNormKernel(const float* x, const float* __restrict__ w, int rows, int di
     const float v = xr[i] * rstd * w[i];
     yr[i] = round_bf16 ? Dsv41RoundBf16(v) : v;
   }
+}
+
+__global__ void __launch_bounds__(256)
+Dsv41RmsNormKernel(const float* x, const float* __restrict__ w, int rows, int dim, float eps,
+                   int round_bf16, float* out) {
+  __shared__ float s_red[8];
+  const int row = static_cast<int>(blockIdx.x);
+  if (row < rows) Dsv41RmsNormRow(x, w, row, dim, eps, round_bf16, out, s_red);
+}
+
+// Two in-place BF16 norms in one launch. Grid: (rows, 2), Block: 256.
+__global__ void __launch_bounds__(256)
+Dsv41RmsNormPairKernel(float* a, const float* __restrict__ wa, int dim_a, float* b, const float* __restrict__ wb, int dim_b,
+                       int rows, float eps) {
+  __shared__ float s_red[8];
+  const int row = static_cast<int>(blockIdx.x);
+  const bool second = blockIdx.y != 0;
+  float* x = second ? b : a;
+  if (row < rows) Dsv41RmsNormRow(x, second ? wb : wa, row, second ? dim_b : dim_a, eps, 1, x, s_red);
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,6 +1204,55 @@ Dsv41SparseAttnKernel(const float* __restrict__ q, const float* __restrict__ kv_
   }
 }
 
+// Broadcast the same lane-zero sum in every wave. Only the eight wave totals cross wave
+// boundaries, so we need one barrier before reusing the scratch and one before reading it.
+__device__ __forceinline__ float Dsv41AttentionSum256(float v, float* scratch) {
+  const int lane = threadIdx.x & 31;
+  const float partial = Dsv41WaveSum(v);
+  __syncthreads();
+  if (lane == 0) scratch[threadIdx.x >> 5] = partial;
+  __syncthreads();
+  const float total = Dsv41WaveSum(lane < 8 ? scratch[lane] : 0.0f);
+  return __shfl(total, 0);
+}
+
+// At most two dimensions belong to a thread. Keep both values through the score reduction
+// so the weighted sum uses the same unpacked keys without another page lookup or FP4 decode.
+__device__ __forceinline__ void Dsv41ExactAttentionHead(
+    const float* qh, const float* win_bank, int win_bank_len, Dsv41KvBank comp_bank, float sink,
+    const int* idxs, int head_dim, int n_topk, float scale, int round_bf16, float* oh) {
+  __shared__ float scratch[8];
+  const int d = static_cast<int>(threadIdx.x);
+  const bool lo = d < head_dim, hi = d + 256 < head_dim;
+  const float q0 = lo ? qh[d] : 0.0f;
+  const float q1 = hi ? qh[d + 256] : 0.0f;
+  float acc0 = 0.0f, acc1 = 0.0f;
+  float max_s = sink, sum_exp = 1.0f;
+  for (int t = 0; t < n_topk; ++t) {
+    const int idx = idxs[t];
+    if (idx < 0) continue;
+    const bool window = idx < win_bank_len;
+    const auto* win = window ? win_bank + static_cast<size_t>(idx) * head_dim : nullptr;
+    const auto* row = window ? nullptr : comp_bank.Row<false>(idx - win_bank_len, head_dim);
+    auto load = [&](int i) { return window ? win[i] : comp_bank.Load<false>(row, head_dim, i); };
+    const float k0 = lo ? load(d) : 0.0f;
+    const float k1 = hi ? load(d + 256) : 0.0f;
+    float part = lo ? fmaf(q0, k0, 0.0f) : 0.0f;
+    if (hi) part = fmaf(q1, k1, part);
+    const float score = Dsv41AttentionSum256(part, scratch) * scale;
+    const float new_max = fmaxf(max_s, score);
+    const float corr = __expf(max_s - new_max);
+    const float w = __expf(score - new_max);
+    sum_exp = sum_exp * corr + w;
+    max_s = new_max;
+    acc0 = fmaf(w, k0, acc0 * corr);
+    acc1 = fmaf(w, k1, acc1 * corr);
+  }
+  const float inv = 1.0f / sum_exp;
+  if (lo) oh[d] = round_bf16 ? Dsv41RoundBf16(acc0 * inv) : acc0 * inv;
+  if (hi) oh[d + 256] = round_bf16 ? Dsv41RoundBf16(acc1 * inv) : acc1 * inv;
+}
+
 // Zero-copy split-bank sparse attention: kv_idx < win_bank_len reads FP32 win_bank,
 // else reads packed FP4 comp_bank[kv_idx - win_bank_len].
 __global__ void __launch_bounds__(256)
@@ -1202,51 +1266,9 @@ Dsv41SparseAttnSplitKernel(const float* __restrict__ q, const float* __restrict_
   const int h = bh - row * n_heads;
   if (row >= rows || head_dim <= 0 || head_dim > 512) return;
 
-  __shared__ float s_red[8];
-  __shared__ float s_q[512];
-  __shared__ float s_acc[512];
-
-  const float* qh = q + (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + h) * static_cast<size_t>(head_dim);
-  const int* idxs = topk_idxs + static_cast<size_t>(row) * static_cast<size_t>(n_topk);
-
-  for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-    s_q[d] = qh[d];
-    s_acc[d] = 0.0f;
-  }
-  __syncthreads();
-
-  float max_s = attn_sink[h];
-  float sum_exp = 1.0f;
-  for (int t = 0; t < n_topk; ++t) {
-    const int kv_idx = idxs[t];
-    if (kv_idx < 0) continue;
-    const bool from_win = (kv_idx < win_bank_len);
-    const float* kv_f32 = from_win ? (win_bank + static_cast<size_t>(kv_idx) * static_cast<size_t>(head_dim)) : nullptr;
-    const auto* comp_row = from_win ? nullptr : comp_bank.Row<false>(kv_idx - win_bank_len, head_dim);
-    float part = 0.0f;
-    for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(comp_row, head_dim, d);
-      part = fmaf(s_q[d], kv_val, part);
-    }
-    const float score = Dsv41BlockSum256(part, s_red) * scale;
-    const float new_max = fmaxf(max_s, score);
-    const float corr = __expf(max_s - new_max);
-    const float w = __expf(score - new_max);
-    sum_exp = sum_exp * corr + w;
-    max_s = new_max;
-    for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(comp_row, head_dim, d);
-      s_acc[d] = fmaf(w, kv_val, s_acc[d] * corr);
-    }
-    __syncthreads();
-  }
-
-  const float inv_sum = 1.0f / sum_exp;
-  float* oh = out + (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + h) * static_cast<size_t>(head_dim);
-  for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-    const float v = s_acc[d] * inv_sum;
-    oh[d] = round_bf16 ? Dsv41RoundBf16(v) : v;
-  }
+  const size_t base = static_cast<size_t>(bh) * head_dim;
+  Dsv41ExactAttentionHead(q + base, win_bank, win_bank_len, comp_bank, attn_sink[h],
+                          topk_idxs + static_cast<size_t>(row) * n_topk, head_dim, n_topk, scale, round_bf16, out + base);
 }
 
 __host__ __device__ constexpr size_t Dsv41SparseHeadOffset(int row, int n_heads, int head, int head_dim) {
@@ -2373,7 +2395,7 @@ Dsv41MoeExl3OutTransformKernel(const Dsv41DeviceExpert* __restrict__ experts, co
 // Uses 2x b128 (K=4), 2x b128 + b64 (K=5), or 3x b128 (K=6) per 8-tile (128-elem) chunk into per-wave LDS
 // with optional shared input rows for verify, overlapped next-chunk prefetch, optional K-split S, and optional
 // fused WHT128+svh+BF16 output (when S == 1). When stagger==0 && S==1, row-invariant 0-ULP across rows=1..6!
-template <int K, int R_MAX, bool FUSED_OUT, bool SharedX = false>
+template <int K, int R_MAX, bool FUSED_OUT, bool SharedX = false, int WeightAux = kDsv41StreamOnceAux>
 __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, const __half* out_scale,
                                                       const __half* xh, int in_dim, int out_dim, int n_valid, int g,
                                                       int s, int S, int stagger, int round_bf16, int out_stride,
@@ -2433,12 +2455,12 @@ __device__ __forceinline__ void Dsv41Exl3FastGemvBody(const uint32_t* tiles, con
   B64u2 pf2_64;
   auto load_chunk = [&](int cc) {
     const int so = cc * kChunkBytes;
-    pf0 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, kDsv41StreamOnceAux);
-    pf1 = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, kDsv41StreamOnceAux);
+    pf0 = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, so, WeightAux);
+    pf1 = __builtin_amdgcn_raw_buffer_load_b128(rs, (32 + lane) * 16, so, WeightAux);
     if constexpr (K == 5) {
-      pf2_64 = __builtin_amdgcn_raw_buffer_load_b64(rs, 256 * 4 + lane * 8, so, kDsv41StreamOnceAux);
+      pf2_64 = __builtin_amdgcn_raw_buffer_load_b64(rs, 256 * 4 + lane * 8, so, WeightAux);
     } else if constexpr (K == 6) {
-      pf2_128 = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, kDsv41StreamOnceAux);
+      pf2_128 = __builtin_amdgcn_raw_buffer_load_b128(rs, (64 + lane) * 16, so, WeightAux);
     }
   };
   auto store_chunk_and_xs = [&](int cc) {
@@ -2572,6 +2594,26 @@ Dsv41Exl3FastGemvKernel(const uint32_t* __restrict__ tiles, const __half* __rest
   const int s = FUSED_OUT ? 0 : static_cast<int>(blockIdx.y);
   Dsv41Exl3FastGemvBody<K, R_MAX, FUSED_OUT, SharedX>(tiles, out_scale, xh, in_dim, out_dim, n_valid, g, s, FUSED_OUT ? 1 : S,
                                              stagger, round_bf16, out_dim, 0, out_or_part, s_wt, s_xs);
+}
+
+// Keep the ascending dot products and fused output transform of verify. Each group owns
+// contiguous input rows, but the output interleaves groups within each row.
+template <int K>
+__global__ void __launch_bounds__(256)
+Dsv41ExactRowsKernel(Dsv41DeviceLinear linear, const Dsv41DeviceLinear* groups, const __half* xh,
+                     int rows, int round_bf16, float* dst) {
+  constexpr int R = kDsv41ExactRows;
+  alignas(16) __shared__ uint32_t weights[8 * 8 * crucible::TileDwords(K)];
+  alignas(16) __shared__ uint32_t inputs[2 * R * 64];
+  const int group = static_cast<int>(blockIdx.z);
+  const int first = static_cast<int>(blockIdx.y) * R;
+  const auto lin = groups ? groups[group] : linear;
+  const int stride = static_cast<int>(gridDim.z) * lin.out_dim;
+  const auto* src = xh + (static_cast<size_t>(group) * rows + first) * lin.in_dim;
+  Dsv41Exl3FastGemvBody<K, R, true, true, 0>(lin.tiles, lin.out_scale, src, lin.in_dim, lin.out_dim,
+                                             min(rows - first, R), blockIdx.x, 0, 1, 0, round_bf16, stride,
+                                             group * lin.out_dim, dst + static_cast<size_t>(first) * stride,
+                                             weights, inputs);
 }
 
 // Batched 8-group wo_a EXL3 input transform: attn_o[row, grp * grp_in..] -> xh_a[(grp * rows + row) * grp_in].
@@ -2749,48 +2791,6 @@ Dsv41Exl3PairFastGemvKernel(const uint32_t* __restrict__ tiles_a, const __half* 
                                              stagger, round_bf16, out_dim, 0, is_b ? dst_b : dst_a, s_wt, s_xs);
 }
 
-// Fused pair EXL3 output transform reducing K-split partials for both w1 and w3 in 1 launch.
-__global__ void __launch_bounds__(256)
-Dsv41Exl3PairOutTransformKernel(const float* __restrict__ part_a, const __half* __restrict__ out_scale_a,
-                                const float* __restrict__ part_b, const __half* __restrict__ out_scale_b, int rows,
-                                int out_dim, int S, int round_bf16, float* __restrict__ dst_a,
-                                float* __restrict__ dst_b) {
-  const int blk_per_row = out_dim >> 7;
-  const int w = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
-  if (w >= rows * blk_per_row) return;
-  const int r = w / blk_per_row;
-  const int blk = w - r * blk_per_row;
-  const int lane = threadIdx.x & 31;
-  const int c0 = blk * 128 + lane * 4;
-  const size_t split_stride = static_cast<size_t>(rows) * static_cast<size_t>(out_dim);
-  const size_t base_off = static_cast<size_t>(r) * static_cast<size_t>(out_dim) + c0;
-
-  float acc_a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  float acc_b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (int s = 0; s < S; ++s) {
-    const float* pa = part_a + static_cast<size_t>(s) * split_stride + base_off;
-    const float* pb = part_b + static_cast<size_t>(s) * split_stride + base_off;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      acc_a[i] += pa[i];
-      acc_b[i] += pb[i];
-    }
-  }
-  __half sca[4], scb[4];
-  crucible::LinScaleLane(out_scale_a, c0, sca);
-  crucible::LinScaleLane(out_scale_b, c0, scb);
-  float va[4], vb[4];
-  crucible::LinOutLane<true>(acc_a, sca, va);
-  crucible::LinOutLane<true>(acc_b, scb, vb);
-  float* da = dst_a + base_off;
-  float* db = dst_b + base_off;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    da[i] = round_bf16 ? Dsv41RoundBf16(va[i]) : va[i];
-    db[i] = round_bf16 ? Dsv41RoundBf16(vb[i]) : vb[i];
-  }
-}
-
 // Multi-row exact EXL3 mul1 GEMV supporting K=1, 15 (1.5 bpw), 2, 25, 3, 35, 4, 5, 6, 7, 8.
 // Processes a = 0..A-1 in strict ascending order for 0-ULP parity across rows == 1 and verify batches (exact mode).
 // Grid: (out_dim / 128, rows), Block: 256 (8 waves, 16 output cols per wave).
@@ -2941,36 +2941,46 @@ Dsv41MoeExactGemvKernel(const Dsv41DeviceExpert* __restrict__ experts, const int
   }
 }
 
-// On-GPU small-row (rows <= 8, total_slots <= 64) expert grouper: deduplicates repeated experts across verify/draft
-// tokens with ZERO host sync! Each bucket holds up to 8 slots sharing the same expert_id.
-// Grid: 1, Block: 32.
+// Groups the route slots of one decode pass by expert, with no host sync. A bucket holds up to max_rows slots of
+// one expert. The newest bucket of an expert is in `last`, so the work is linear in the slots: a pass of 48 rows
+// has 288 slots and more than 100 experts. Grid: 1, Block: 32.
 __global__ void __launch_bounds__(32)
 Dsv41MoeGroupSmallRowsKernel(const int* __restrict__ ids, int total_slots, Dsv41MoeSmallBucket* __restrict__ buckets,
                              int* __restrict__ d_n_unique, int max_rows = 8) {
-  if (threadIdx.x != 0) return;
-  int n_unique = 0;
-  for (int s = 0; s < total_slots; ++s) {
-    const int e = ids[s];
-    if (e < 0) continue;
-    int found = -1;
-    for (int b = 0; b < n_unique; ++b) {
-      if (buckets[b].expert_id == e && buckets[b].count < min(max_rows, 8)) {
-        found = b;
-        break;
-      }
-    }
-    if (found >= 0) {
-      const int c = buckets[found].count;
-      buckets[found].slots[c] = s;
-      buckets[found].count = c + 1;
-    } else {
-      buckets[n_unique].expert_id = e;
-      buckets[n_unique].count = 1;
-      buckets[n_unique].slots[0] = s;
-      ++n_unique;
-    }
+  __shared__ short route[kDsv41GroupSlots], last[kDsv41GroupExperts];
+  __shared__ Dsv41MoeSmallBucket local[kDsv41GroupSlots];
+  __shared__ int n_unique;
+  const int lane = threadIdx.x, cap = min(max_rows, 8);
+  if (total_slots > kDsv41GroupSlots) {  // The caller selects this kernel only up to this count.
+    if (lane == 0) *d_n_unique = 0;
+    return;
   }
-  *d_n_unique = n_unique;
+  for (int s = lane; s < total_slots; s += 32) {
+    const int e = ids[s];
+    route[s] = static_cast<short>(e >= 0 && e < kDsv41GroupExperts ? e : -1);
+  }
+  for (int e = lane; e < kDsv41GroupExperts; e += 32) last[e] = -1;
+  __syncthreads();
+  if (lane == 0) {
+    int n = 0;
+    for (int s = 0; s < total_slots; ++s) {
+      const int e = route[s];
+      if (e < 0) continue;
+      const int b = last[e];
+      if (b >= 0 && local[b].count < cap) {
+        local[b].slots[local[b].count++] = s;
+        continue;
+      }
+      local[n].expert_id = e;
+      local[n].count = 1;
+      local[n].slots[0] = s;
+      last[e] = static_cast<short>(n++);
+    }
+    n_unique = n;
+    *d_n_unique = n;
+  }
+  __syncthreads();
+  for (int b = lane; b < n_unique; b += 32) buckets[b] = local[b];
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -3008,7 +3018,7 @@ struct Dsv41MoeChunk {
 
 // Low-VGPR high-occupancy K-split coalesced MoE GEMV for decode (rows == 1, K=1..3).
 // Direct 3D grid (out_dim/128, n_mat * S, total_slots), Block: 256, ~30 VGPRs -> 4 WGs/CU = 32 waves/CU, SCRATCH=0!
-template <int K>
+template <int K, bool Ascending = false>
 __global__ void __launch_bounds__(256)
 Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const int* __restrict__ ids, int total_slots,
                          const __half* __restrict__ xh_a, const __half* __restrict__ xh_b, int in_dim, int out_dim,
@@ -3057,7 +3067,8 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
   const uint32_t* xg = Dsv41UniformPtr(reinterpret_cast<const uint32_t*>((z == 0) ? xh_a : xh_b)) +
                        static_cast<size_t>(slot) * static_cast<size_t>(A) * 8u;
 
-  const int off_c = __builtin_amdgcn_readfirstlane((wave * 3 + grp * 5 + z * 7 + e * 3 + s) % n_chunks);
+  // Exact projections use one unsplit dot product, starting at the first packet on every wave.
+  const int off_c = Ascending ? 0 : __builtin_amdgcn_readfirstlane((wave * 3 + grp * 5 + z * 7 + e * 3 + s) % n_chunks);
   auto c_at = [&](int ci) -> int {
     int v = ci + off_c;
     if (v >= n_chunks) v -= n_chunks;
@@ -3111,7 +3122,7 @@ Dsv41MoeFastGemvR1Kernel(const Dsv41DeviceExpert* __restrict__ experts, const in
 #endif
 }
 
-// On-GPU expert-deduplicated multi-row (rows = 2..8) K-split coalesced MoE GEMV (K=1..3, ZERO host sync!).
+// On-GPU expert-deduplicated multi-row (rows = 2..63) K-split coalesced MoE GEMV (K=1..3, ZERO host sync!).
 // Loads each unique active expert's weight tiles ONCE from DRAM and reuses decoded P[0..3] across all 1..8 slots in bucket.
 // Grid: (out_dim/128, n_mat * S, max_buckets), Block: 256. SCRATCH=0.
 template <int K>
@@ -4169,51 +4180,9 @@ Dsv41BatchedSparseAttnSplitKernel(const float* __restrict__ q, const float* __re
   const Dsv41KvBank comp_bank(args.comp_data[b], native, args.comp_pg[b]);
   const int n_topk = args.win_k[b] + args.comp_k[b];
 
-  __shared__ float s_red[8];
-  __shared__ float s_q[512];
-  __shared__ float s_acc[512];
-
-  const float* qh = q + (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + h) * static_cast<size_t>(head_dim);
-  const int* idxs = topk_idxs + static_cast<size_t>(row) * static_cast<size_t>(idx_stride);
-
-  for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-    s_q[d] = qh[d];
-    s_acc[d] = 0.0f;
-  }
-  __syncthreads();
-
-  float max_s = attn_sink[h];
-  float sum_exp = 1.0f;
-  for (int t = 0; t < n_topk; ++t) {
-    const int kv_idx = idxs[t];
-    if (kv_idx < 0) continue;
-    const bool from_win = (kv_idx < win_bank_len);
-    const float* kv_f32 = from_win ? (win_bank + static_cast<size_t>(kv_idx) * static_cast<size_t>(head_dim)) : nullptr;
-    const auto* comp_row = from_win ? nullptr : comp_bank.Row<false>(kv_idx - win_bank_len, head_dim);
-    float part = 0.0f;
-    for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(comp_row, head_dim, d);
-      part = fmaf(s_q[d], kv_val, part);
-    }
-    const float score = Dsv41BlockSum256(part, s_red) * scale;
-    const float new_max = fmaxf(max_s, score);
-    const float corr = __expf(max_s - new_max);
-    const float w = __expf(score - new_max);
-    sum_exp = sum_exp * corr + w;
-    max_s = new_max;
-    for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-      const float kv_val = from_win ? kv_f32[d] : comp_bank.Load<false>(comp_row, head_dim, d);
-      s_acc[d] = fmaf(w, kv_val, s_acc[d] * corr);
-    }
-    __syncthreads();
-  }
-
-  const float inv_sum = 1.0f / sum_exp;
-  float* oh = out + (static_cast<size_t>(row) * static_cast<size_t>(n_heads) + h) * static_cast<size_t>(head_dim);
-  for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += 256) {
-    const float v = s_acc[d] * inv_sum;
-    oh[d] = round_bf16 ? Dsv41RoundBf16(v) : v;
-  }
+  const size_t base = static_cast<size_t>(bh) * head_dim;
+  Dsv41ExactAttentionHead(q + base, win_bank, win_bank_len, comp_bank, attn_sink[h],
+                          topk_idxs + static_cast<size_t>(row) * idx_stride, head_dim, n_topk, scale, round_bf16, out + base);
 }
 
 // Coalesced multi-slot BF16 WMMA FlashAttention (HD = 512, BH = 16 or 32) across C slots in one launch.

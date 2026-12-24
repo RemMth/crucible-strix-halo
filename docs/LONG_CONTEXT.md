@@ -10,7 +10,7 @@ positions, also in a long configuration. Setup offers three configurations by na
 
 | Name | Setup | Server flags | Sessions | Session state (engine formula) |
 |---|---|---|---|---|
-| default | `./crucible setup` | `--streams 4 --ctx 262144` | 4 of 262,144 | 28.28 GB |
+| default | `./crucible setup --model flash-next` | `--streams 4 --ctx 262144` | 4 of 262,144 | 28.28 GB |
 | long | `./crucible setup --layout long` | `--streams 3 --ctx 524288 --short-streams 2 --short-ctx 262144` | 1 of 524,288 and 2 of 262,144 | 28.05 GB |
 | two long | `./crucible setup --layout two-long` | `--streams 2 --ctx 524288` | 2 of 524,288 | 27.83 GB |
 
@@ -64,7 +64,7 @@ What the long configurations cost:
 | Requests above 524,288 tokens | HTTP 400 `context_length` | |
 
 More limits of this first version are in the [Changelog](../CHANGELOG.md) (v0.37.0, "Long context").
-The setup steps are in the [setup guide](QUICKSTART.md#option-a-long-context-yarn).
+The setup steps are in the [Flash-Next guide](models/flash-next.md#4-optional-sidecars-and-modes).
 
 ## QSA KV cache quantization (`--kv-cache-dtype`)
 

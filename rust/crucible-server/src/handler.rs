@@ -14,20 +14,26 @@ use crucible_chat::thinking::ThinkCap;
 use crucible_chat::{Dict, Value};
 use std::sync::Arc;
 
+mod choices;
+mod retry;
 #[cfg(test)]
 mod tests;
+
+pub use retry::RETRY_ROOM_FLOOR;
 
 pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
 pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MESSAGES_PATH: &str = "/v1/messages";
 pub const RESPONSES_PATH: &str = "/v1/responses";
-pub const LOGGED_PATHS: [&str; 12] = [
+pub const LOGGED_PATHS: [&str; 14] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/models",
+    "/v1/identity",
     "/v1/crucible/trace",
     "/v1/crucible/version",
+    KV_POOL_RELEASE_PATH,
     COUNT_TOKENS_PATH,
     "/tokenize",
     "/v1/tokenize",
@@ -36,8 +42,10 @@ pub const LOGGED_PATHS: [&str; 12] = [
     MESSAGES_PATH,
     RESPONSES_PATH,
 ];
+/// Release idle KV segments, so another process can use the memory (#297).
+pub const KV_POOL_RELEASE_PATH: &str = "/v1/crucible/kv-pool/release";
 /// Dashboards poll these at 1 Hz: a successful response writes no access line. Errors still log.
-pub const QUIET_PATHS: [&str; 1] = ["/v1/crucible/kv-pool"];
+pub const QUIET_PATHS: [&str; 2] = ["/v1/crucible/kv-pool", "/metrics"];
 pub const REFUSED_HOST: &str = crate::hosts::REFUSED;
 
 /// The fixed client texts of the protocol errors (PROTOCOL_ERRORS).
@@ -87,6 +95,26 @@ pub fn declared_length(headers: Option<&Headers>) -> Option<u64> {
         return None;
     }
     l.parse().ok()
+}
+
+/// Parse optional `?digest=full` or `?digest=manifest` on `GET /v1/identity`.
+pub fn identity_full_digest(query: &str) -> Result<bool, ApiError> {
+    let mut full = false;
+    for pair in query.split(['&', ';']) {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(k) == "digest" {
+            let value = percent_decode(v);
+            match value.as_str() {
+                "full" => full = true,
+                "" | "manifest" => full = false,
+                _ => return Err(ApiError::param("digest must be 'full' or 'manifest'.", "digest")),
+            }
+        }
+    }
+    Ok(full)
 }
 
 /// http.trace_since
@@ -148,11 +176,11 @@ pub fn continuation_request(request: &Request, room: i64, prompt_ids: &[i64], in
     if request.penalized() {
         follow.penalty_prompt = Some(prompt_ids.len() as i64);
     }
-    if request.phased() {
+    if request.phased() || in_thinking == Some(true) {
         follow.phase_prompt = Some(prompt_ids.len() as i64);
-        if let Some(thinking) = in_thinking {
-            follow.in_thinking = Some(thinking);
-        }
+    }
+    if let Some(thinking) = in_thinking {
+        follow.in_thinking = Some(thinking);
     }
     follow
 }
@@ -235,7 +263,19 @@ pub struct Handler<'s> {
     pub on_keyed: Option<Box<dyn FnMut() + 's>>,
     /// The read deadline: the head and body are in (Handler.request_read).
     pub on_read: Option<Box<dyn FnMut() + 's>>,
+    /// The last check of the client while events come.
+    client_checked: f64,
+    /// The tokens of the choices of an n > 1 request.
+    choice_tokens: usize,
+    /// The request of this choice (n > 1).
+    group: Option<Arc<choices::Group>>,
+    /// The thoughts that the server closed.
+    closed_thoughts: usize,
 }
+
+/// NemoChonk can open a thought again after a close, and each close starts a job. After this many closes, the next
+/// thought that reaches a limit ends the reply.
+const MAX_CLOSED_THOUGHTS: usize = 4;
 
 enum Outcome {
     Ended,
@@ -254,7 +294,18 @@ impl<'s> Handler<'s> {
             api_body: Value::Null,
             on_keyed: None,
             on_read: None,
+            client_checked: monotonic(),
+            choice_tokens: 0,
+            group: None,
+            closed_thoughts: 0,
         }
+    }
+
+    fn push_job(&mut self, job: JobRef) {
+        if let Some(group) = &self.group {
+            group.add(&job);
+        }
+        self.wire.jobs.push(job);
     }
 
     fn headers(&self) -> Headers {
@@ -436,6 +487,14 @@ impl<'s> Handler<'s> {
             "commit" => crate::version::server_commit()};
             return self.wire.send_json(200, &Value::Dict(body), &[]);
         }
+        if path == "/v1/identity" {
+            let full = identity_full_digest(query)?;
+            let body = match service.identity() {
+                Some(state) => state.to_response_dict(service, full),
+                None => crate::identity::fallback_response_dict(service),
+            };
+            return self.wire.send_json(200, &Value::Dict(body), &[]);
+        }
         if path == "/v1/crucible/kv-pool" {
             let body = match service.backend.kv_pool_snapshot() {
                 Some(mut snapshot) => {
@@ -461,6 +520,10 @@ impl<'s> Handler<'s> {
             body.extend(health_counts(service));
             return self.wire.send_json(200, &Value::Dict(body), &[]);
         }
+        if path == "/metrics" {
+            let body = crate::metrics_prom::render(service.backend.as_ref());
+            return self.wire.send_text(200, &body, "text/plain; version=0.0.4; charset=utf-8");
+        }
         if path != "/v1/models" {
             return Err(ApiError::status("This endpoint is not supported.", 404).into());
         }
@@ -481,7 +544,7 @@ impl<'s> Handler<'s> {
             "ablate" => ablate, "loop" => looping, "prime" => canon, "canon" => canon, "vision" => service.opt.vision.is_some(),
         };
         let mut data = Vec::new();
-        for mode in crate::modifiers::Modifiers::advertised(canon, looping, ablate) {
+        for mode in service.advertised_modes() {
             let active = mode.names().map(Value::str).collect();
             let mut caps = capabilities.clone();
             caps.insert("active_modifiers".into(), Value::List(active));
@@ -560,8 +623,23 @@ impl<'s> Handler<'s> {
         self.keepalive(crate::tunables::get().keepalive_seconds)
     }
 
+    /// idle() runs only when no event comes. Tokens can come faster than its poll, so read the client here too.
+    fn check_client(&mut self) -> Res<()> {
+        let now = monotonic();
+        if now - self.client_checked < crate::tunables::get().poll_seconds {
+            return Ok(());
+        }
+        self.client_checked = now;
+        if self.wire.conn.client_gone() {
+            return Err(Fail::Gone("ConnectionResetError"));
+        }
+        Ok(())
+    }
+
     fn keepalive(&mut self, interval: f64) -> Res<()> {
-        if self.output.as_ref().is_some_and(|o| o.headers_sent) && monotonic() - self.wire.last_write >= interval {
+        // The choices of one reply share a wire. Their request keeps it alive.
+        if self.output.as_ref().is_some_and(|o| o.headers_sent && !o.is_choice())
+            && monotonic() - self.wire.last_write >= interval {
             self.wire.write(b": keepalive\n\n")?;
             self.wire.last_write = monotonic();
         }
@@ -574,6 +652,7 @@ impl<'s> Handler<'s> {
         let timeout = if first { t.first_event_seconds } else { t.next_event_seconds };
         let mut idle = || self.idle();
         let event = next_event(job.as_ref(), timeout, Some(&mut idle))?;
+        self.check_client()?;
         // A busy queue can still leave the wire silent while the tool parser buffers arguments.
         self.keepalive(t.keepalive_seconds)?;
         Ok(event)
@@ -615,7 +694,37 @@ impl<'s> Handler<'s> {
             render_strict,
             call_form: s.call_form().map(str::to_string),
             allow_numeric_reasoning_effort: s.tokenizer.flag("deepseekv41"),
+            choices: self
+                .adapter
+                .is_none()
+                .then(|| crate::api::ChoiceLimit { streams: s.backend.choice_slots() }),
         })
+    }
+
+    fn kv_pool_release(&mut self) -> Res<()> {
+        let Value::Dict(body) = self.read_body()? else {
+            return Err(ApiError::new("The request must be a JSON object.").into());
+        };
+        if let Some(name) = body.keys().find(|k| k.as_str() != "target_segments") {
+            return Err(ApiError::new(format!("Unknown field: {name}.")).into());
+        }
+        let target = match body.get("target_segments") {
+            None => 0,
+            Some(Value::Int(n)) if (0..=256).contains(n) => *n as u32,
+            Some(_) => {
+                let text = "target_segments must be an integer from 0 to 256.";
+                return Err(ApiError::param(text, "target_segments").into());
+            }
+        };
+        let released = self.service.backend.kv_pool_release(target)?;
+        let mut reply = released.unwrap_or_default();
+        // An engine without a pool answers too.
+        let supported = matches!(reply.get("supported"), Some(Value::Bool(true)));
+        reply.insert("object".into(), Value::str("crucible.kv_pool.release"));
+        reply.insert("schema_version".into(), Value::Int(1));
+        reply.insert("supported".into(), Value::Bool(supported));
+        reply.insert("model".into(), Value::str(&self.service.opt.model));
+        self.wire.send_json(200, &Value::Dict(reply), &[])
     }
 
     fn tokenize(&mut self) -> Res<()> {
@@ -692,6 +801,7 @@ impl<'s> Handler<'s> {
         self.wire.jobs.clear();
         self.output = None;
         self.body_read = false;
+        self.choice_tokens = 0;
         self.wire.last_write = monotonic();
         let address = self.wire.conn.client_address();
         let route = self.req.path.split('?').next().unwrap_or("").to_string();
@@ -710,8 +820,9 @@ impl<'s> Handler<'s> {
             Err(Fail::Gone(_)) => {
                 self.wire.close_connection = true;
                 if !self.wire.jobs.is_empty() {
+                    let started = started || self.output.as_ref().is_some_and(|o| o.headers_sent);
                     let request_id = self.wire.request_id();
-                    let count = self.output.as_ref().map(|o| o.ids.len()).unwrap_or(0);
+                    let count = self.output.as_ref().map_or(0, |o| o.ids.len()) + self.choice_tokens;
                     let crid = self.wire.client_request_id.clone();
                     self.service.emit(&metrics::cancel_line(&request_id, count as i64, started, crid.as_deref()));
                 }
@@ -732,14 +843,9 @@ impl<'s> Handler<'s> {
     }
 
     fn capture(&mut self, request: &Request, prompt_ids: &[i64]) {
+        self.capture_turn(request, prompt_ids);
         let service = self.service;
         let output_ids = self.output.as_ref().map(|o| o.ids.as_slice()).unwrap_or_default();
-        let (tools, thinking) = (!request.tools.is_empty(), request.enable_thinking);
-        if service.capture.is_some() {
-            service.capture_turn(tools, thinking, prompt_ids, output_ids);
-            let turns: Vec<Value> = self.wire.jobs.iter().map(|job| job.turn()).collect();
-            service.capture_draft(tools, thinking, &turns);
-        }
         if service.opt.extend_tool_tails {
             if let Some(message) = self.output.as_ref().and_then(|o| o.message.as_ref()) {
                 if message.truthy() {
@@ -747,6 +853,18 @@ impl<'s> Handler<'s> {
                 }
             }
         }
+    }
+
+    fn capture_turn(&self, request: &Request, prompt_ids: &[i64]) {
+        let service = self.service;
+        if service.capture.is_none() {
+            return;
+        }
+        let output_ids = self.output.as_ref().map(|o| o.ids.as_slice()).unwrap_or_default();
+        let (tools, thinking) = (!request.tools.is_empty(), request.enable_thinking);
+        service.capture_turn(tools, thinking, prompt_ids, output_ids);
+        let turns: Vec<Value> = self.wire.jobs.iter().map(|job| job.turn()).collect();
+        service.capture_draft(tools, thinking, &turns);
     }
 
     fn post_body(
@@ -766,6 +884,7 @@ impl<'s> Handler<'s> {
             COUNT_TOKENS_PATH => return self.count_tokens(),
             "/tokenize" | "/v1/tokenize" => return self.tokenize(),
             "/apply-template" => return self.apply_template(),
+            KV_POOL_RELEASE_PATH => return self.kv_pool_release(),
             _ => {}
         }
         let (kind, body, format_field, render_strict) = if let Some(adapter) = self.adapter.clone() {
@@ -810,7 +929,9 @@ impl<'s> Handler<'s> {
             options.insert("client_request_id".into(), Value::Str(crid));
         }
         let cap = service.think_cap(&request);
-        if cap.is_some() {
+        let loop_guard_armed =
+            service.thinking_loop_guard_active(&request) && service.tokenizer.has("think_close_ids");
+        if cap.is_some() || loop_guard_armed {
             options.insert("log_turn".into(), Value::Bool(false));
         }
         if !offsets.is_empty() {
@@ -835,6 +956,15 @@ impl<'s> Handler<'s> {
                 }
             }
         }
+        if !request.cache_breakpoints.is_empty()
+            && request.cache_control != "bypass"
+            && service.tokenizer.has("cache_breakpoint_tokens")
+        {
+            let bps = service.tokenizer.cache_breakpoint_tokens(&request, &prompt_ids)?;
+            if !bps.is_empty() {
+                options.insert("cache_breakpoints".into(), ints(&bps));
+            }
+        }
         if service.opt.extend_tool_tails && crate::tool_tail::running(service.tail_extensions.as_ref(), &prompt_ids)? {
             let tails = service.tail_extensions.clone();
             crate::tool_tail::wait(tails.as_ref(), &prompt_ids, service.log.as_ref(), &mut || self.idle())?;
@@ -843,10 +973,14 @@ impl<'s> Handler<'s> {
         if let Some(c) = &cap {
             first_options.insert("think_cap".into(), Value::Int(c.tokens));
         }
+        if !request.choice_seeds.is_empty() {
+            let shared = choices::Shared { prompt_ids: &prompt_ids, options: &options, cap: &cap };
+            return self.serve_choices(&request, &first_options, shared, adapted, started);
+        }
         let job = service
             .backend
             .submit_checked(&prompt_ids, &request, &first_options, &mut || self.wire.conn.client_gone())?;
-        self.wire.jobs.push(job);
+        self.push_job(job);
         let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
         let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
         output.adapted = adapted;
@@ -890,6 +1024,9 @@ impl<'s> Handler<'s> {
         let mut prompt_count = prompt_ids.len();
         let mut first_id = 0usize;
         let mut event = first;
+        let loop_guard_armed =
+            self.service.thinking_loop_guard_active(request) && self.service.tokenizer.has("think_close_ids");
+        let mut loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
         loop {
             let token = self.service.validate_event(&event, self.out().ids.len(), prompt_count, request, first_id)?;
             let Some(token) = token else {
@@ -905,13 +1042,23 @@ impl<'s> Handler<'s> {
                     }
                 }
             };
-            let outcome = if self.service.tokenizer.is_stop(token)? {
-                self.keep_end_of_turn(request, prompt_ids, prompt_count, &job, token, first_id, options, cap.as_ref())?
+            let is_stop = self.service.tokenizer.is_stop(token)?;
+            let outcome = if is_stop {
+                self.keep_end_of_turn(
+                    request,
+                    prompt_ids,
+                    prompt_count,
+                    &job,
+                    token,
+                    first_id,
+                    options,
+                    cap.as_ref(),
+                )?
             } else {
                 None
             };
             match outcome {
-                Some(Outcome::Ended) => return self.end_stopped(cap.as_ref(), prompt_ids),
+                Some(Outcome::Ended) => return self.end_stopped(cap.as_ref(), loop_guard_armed, prompt_ids),
                 Some(Outcome::Continued) => {
                     job = self.wire.jobs.last().unwrap().clone();
                     prompt_count = prompt_ids.len() + self.out().ids.len();
@@ -921,6 +1068,7 @@ impl<'s> Handler<'s> {
                 }
                 None => {}
             }
+            let was_thinking = self.out().thinking();
             let crucible_t = event.get("crucible_t").cloned().unwrap_or(Value::Null);
             self.with_output(|o, w, s| o.token(w, s, token, crucible_t))?;
             if request.top_logprobs != 0 {
@@ -928,17 +1076,70 @@ impl<'s> Handler<'s> {
                     self.output.as_mut().unwrap().scores = Some(lp.clone());
                 }
             }
-            if cap.is_some() && !self.out().think.thinking && !job.think_cap().is_null() {
+            let now_thinking = self.out().thinking();
+            if now_thinking && !was_thinking {
+                // A thought opens, and NemoChonk can open more than one. Each has its own guard.
+                loop_guard = loop_guard_armed.then(crate::thinking_loop::ThinkingLoopGuard::new);
+            }
+            if cap.is_some() && !now_thinking && !job.think_cap().is_null() {
                 job.clear_think_cap();
             }
             if self.out().stopped() {
-                return self.end_stopped(cap.as_ref(), prompt_ids);
+                return self.end_stopped(cap.as_ref(), loop_guard_armed, prompt_ids);
             }
-            if let Some(c) = &cap {
-                if self.out().think.thinking && self.out().ids.len() as i64 == c.tokens {
-                    match self.close_thinking(request, prompt_ids, c, options)? {
+            // The model ended its turn. A close after its stop token would start a second answer.
+            let mut closed_now = false;
+            if let Some(c) = cap.as_ref().filter(|_| !is_stop) {
+                let n = self.out().ids.len() as i64;
+                // A thought that opens after the cap is above it at once.
+                if now_thinking && n >= c.tokens {
+                    closed_now = true;
+                    let c = ThinkCap { tokens: n, by: c.by };
+                    match self.close_thinking(request, prompt_ids, &c, options)? {
                         None => {
-                            self.log_turn(cap.as_ref(), prompt_ids, &dict! {"finish_reason" => "length"});
+                            self.log_turn(
+                                cap.as_ref(),
+                                loop_guard_armed,
+                                prompt_ids,
+                                &dict! {"finish_reason" => "length"},
+                            );
+                            let ev = self.opened_count(dict! {"finish_reason" => "length"}, prompt_ids);
+                            return self.with_output(|o, w, s| o.finish(w, s, &ev));
+                        }
+                        Some(prompt) => {
+                            prompt_count = prompt.len();
+                            job = self.wire.jobs.last().unwrap().clone();
+                            first_id = self.out().ids.len();
+                        }
+                    }
+                }
+            }
+            // Stage 2 safety net: active only while thinking is open; never intervenes outside thinking.
+            if !closed_now && !is_stop && was_thinking && now_thinking {
+                if let Some(trigger) = loop_guard.as_mut().and_then(|g| g.observe(token)) {
+                    let n = self.out().ids.len() as i64;
+                    let request_id = self.wire.request_id();
+                    self.service.emit(&metrics::thinking_loop_guard_line(
+                        &request_id,
+                        n,
+                        trigger.period,
+                        trigger.repeats,
+                        trigger.window_dup,
+                    ));
+                    if !job.think_cap().is_null() {
+                        job.clear_think_cap();
+                    }
+                    let loop_cap = ThinkCap { tokens: n, by: "loop_guard" };
+                    let mut close_opts = options.clone();
+                    close_opts.insert("log_turn".into(), Value::Bool(false));
+                    match self.close_thinking(request, prompt_ids, &loop_cap, &close_opts)? {
+                        None => {
+                            self.log_turn(
+                                cap.as_ref(),
+                                loop_guard_armed,
+                                prompt_ids,
+                                &dict! {"finish_reason" => "length"},
+                            );
                             let ev = self.opened_count(dict! {"finish_reason" => "length"}, prompt_ids);
                             return self.with_output(|o, w, s| o.finish(w, s, &ev));
                         }
@@ -953,11 +1154,19 @@ impl<'s> Handler<'s> {
             let first_wait = first_id != 0 && self.out().ids.len() == first_id;
             event = self.wait_event(&job, first_wait)?;
         }
-        self.log_turn(cap.as_ref(), prompt_ids, &event);
+        let mut end = self.with_output(|o, _, s| o.conclude(s, &event));
+        if let Ok(first) = &end {
+            if let Some((done, retried)) = self.retry_tool_call(request, prompt_ids, options, &event, first)? {
+                (event, end) = (done, Ok(retried));
+                first_id = self.out().ids.len();
+            }
+        }
+        self.log_turn(cap.as_ref(), loop_guard_armed, prompt_ids, &event);
+        let end = end?;
         if first_id != 0 {
             event = self.opened_count(event, prompt_ids);
         }
-        self.with_output(|o, w, s| o.finish(w, s, &event))
+        self.with_output(|o, w, s| o.deliver(w, s, &event, end))
     }
 
     fn resume_bounded(
@@ -978,25 +1187,26 @@ impl<'s> Handler<'s> {
         let Some(bounded) = bounded else { return Ok(None) };
         if first_id as i64 + bounded != n
             || room < 1
-            || self.out().think.thinking
+            || self.out().thinking()
             || event.get("finish_reason").and_then(Value::as_str) != Some("length")
         {
             return Ok(None);
         }
         let continuation = concat(prompt_ids, &self.out().ids);
         let mut opts = options.clone();
+        opts.shift_remove("thinking_dry");
         constraint_start(request, prompt_ids, &mut opts);
         let next = self.service.backend.submit(
             &continuation,
             &continuation_request(request, room, prompt_ids, Some(false)),
             &opts,
         )?;
-        self.wire.jobs.push(next);
+        self.push_job(next);
         Ok(Some(continuation))
     }
 
-    fn end_stopped(&mut self, cap: Option<&ThinkCap>, prompt_ids: &[i64]) -> Res<()> {
-        self.log_turn(cap, prompt_ids, &dict! {"finish_reason" => "stop"});
+    fn end_stopped(&mut self, cap: Option<&ThinkCap>, log_here: bool, prompt_ids: &[i64]) -> Res<()> {
+        self.log_turn(cap, log_here, prompt_ids, &dict! {"finish_reason" => "stop"});
         let ev = self.opened_count(dict! {"finish_reason" => "stop"}, prompt_ids);
         self.with_output(|o, w, s| o.finish(w, s, &ev))
     }
@@ -1072,13 +1282,16 @@ impl<'s> Handler<'s> {
             _ => 0,
         };
         let mut opts = options.clone();
+        if !thinking_now {
+            opts.shift_remove("thinking_dry");
+        }
         if left > 0 {
             opts.insert("think_cap".into(), Value::Int(left));
         }
         constraint_start(request, prompt_ids, &mut opts);
         let ids = concat(prompt_ids, &self.out().ids);
         let next = service.backend.submit(&ids, &follow, &opts)?;
-        self.wire.jobs.push(next);
+        self.push_job(next);
         Ok(Some(Outcome::Continued))
     }
 
@@ -1094,8 +1307,10 @@ impl<'s> Handler<'s> {
         event
     }
 
-    fn log_turn(&self, cap: Option<&ThinkCap>, prompt_ids: &[i64], event: &Dict) {
-        let Some(_) = cap else { return };
+    fn log_turn(&self, cap: Option<&ThinkCap>, log_here: bool, prompt_ids: &[i64], event: &Dict) {
+        if cap.is_none() && !log_here {
+            return;
+        }
         let service = self.service;
         // getattr(job, "turn", None) or metrics.new_turn(): an empty turn is falsy too.
         let (first, own_turn) = match self.wire.first_turn() {
@@ -1118,7 +1333,8 @@ impl<'s> Handler<'s> {
             let closed = self.out().closed.clone().or(cap.cloned());
             metrics::request_line(&first, &counts, closed.as_ref(), Some(&cont), Some(event))
         };
-        let decode = metrics::final_decode_line(&line, &first);
+        let active = service.backend.health_load().active as i64;
+        let decode = metrics::final_decode_or_progress(&line, &first, active);
         if let Some(decode) = decode {
             // emit_turn: owner["decode_final"] = True on the first job's turn (a new_turn stand-in is not kept).
             if let Some(job) = self.wire.jobs.first().filter(|_| own_turn) {
@@ -1138,9 +1354,20 @@ impl<'s> Handler<'s> {
     ) -> Res<Option<Vec<i64>>> {
         let service = self.service;
         let first = self.wire.jobs.last().unwrap().clone();
+        if self.closed_thoughts == MAX_CLOSED_THOUGHTS {
+            // Another close would start another job for a model that only thinks. End as at max_tokens.
+            first.cancel();
+            return Ok(None);
+        }
+        self.closed_thoughts += 1;
         let close = service.tokenizer.think_close_ids()?;
         let n = self.out().ids.len() as i64;
         let keep = (request.max_tokens - n).max(0) as usize;
+        let end_id = match service.tokenizer.think_end_id() {
+            Value::Int(id) => Some(id),
+            _ => None,
+        };
+        let close = shortest_close(close, keep, end_id);
         let written: Vec<i64> = close.iter().take(keep).copied().collect();
         for token in &written {
             let t = *token;
@@ -1170,6 +1397,7 @@ impl<'s> Handler<'s> {
         }
         let follow = continuation_request(request, room, prompt_ids, Some(false));
         let mut opts = options.clone();
+        opts.shift_remove("thinking_dry");
         constraint_start(request, prompt_ids, &mut opts);
         let next = if service.backend.has_continue_job() {
             service.backend.continue_job(&first, &continuation, &follow, &opts)?
@@ -1177,9 +1405,20 @@ impl<'s> Handler<'s> {
             first.cancel();
             service.backend.submit(&continuation, &follow, &opts)?
         };
-        self.wire.jobs.push(next);
+        self.push_job(next);
         Ok(Some(continuation))
     }
+}
+
+/// When the sentence leaves no answer token in room, the end token alone still lands the thought.
+fn shortest_close(mut close: Vec<i64>, room: usize, end_id: Option<i64>) -> Vec<i64> {
+    if close.len() > 1 && close.len() >= room {
+        if let Some(pos) = end_id.and_then(|e| close.iter().rposition(|&id| id == e)) {
+            return vec![close[pos]];
+        }
+        close.drain(..close.len() - 1);
+    }
+    close
 }
 
 fn sampling_defaults(service: &Service) -> Value {

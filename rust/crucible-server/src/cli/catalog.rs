@@ -56,8 +56,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq",
         revision: "main",
         bpw: "4.08 HQ",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
         disk_gb: 31,
         license: "Apache-2.0",
         modifiers: &["-prime", "MTP-7", "vision"],
@@ -70,8 +70,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw",
         revision: "main",
         bpw: "4.5",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
         disk_gb: 39,
         license: "Apache-2.0",
         modifiers: &["-prime", "MTP-7", "vision"],
@@ -84,8 +84,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw",
         revision: "main",
         bpw: "5.05",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
         disk_gb: 46,
         license: "Apache-2.0",
         modifiers: &["-prime", "MTP-7", "vision"],
@@ -154,8 +154,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "r0b0tlab/Inkling-2-Mini-EXL3-4.09bpw-SAGE-REXL3",
         revision: "main",
         bpw: "4.09 SAGE",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
         disk_gb: 16,
         license: "Apache-2.0",
         modifiers: &["DFlash2"],
@@ -168,12 +168,26 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "turboderp/Inkling-2-Mini-exl3",
         revision: "sc_5.10bpw",
         bpw: "5.10",
-        min_ram_gb: 96,
-        ram_tier: "96 to 128 GB",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
         disk_gb: 20,
         license: "Apache-2.0",
         modifiers: &["DFlash2"],
         default_pick: false,
+    },
+    CatalogEntry {
+        alias: "muse-glimmer",
+        family: "muse_glimmer",
+        display_name: "Muse-Glimmer-1.5-30B",
+        repo: "Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw",
+        revision: "main",
+        bpw: "4.0 SC",
+        min_ram_gb: 64,
+        ram_tier: "64 to 128 GB",
+        disk_gb: 18,
+        license: "Apache-2.0",
+        modifiers: &["DFlash2"],
+        default_pick: true,
     },
     CatalogEntry {
         alias: "glm5",
@@ -255,14 +269,9 @@ impl FitStatus {
 pub fn fits_host(entry: &CatalogEntry, host: &HostMemory) -> FitStatus {
     match host.class {
         MemoryClass::Full128G => FitStatus::Yes,
-        MemoryClass::Mid96G => {
-            if entry.min_ram_gb <= 96 {
-                FitStatus::Yes
-            } else {
-                FitStatus::No
-            }
-        }
-        MemoryClass::Small => FitStatus::No,
+        MemoryClass::Mid96G if entry.min_ram_gb <= 96 => FitStatus::Yes,
+        MemoryClass::Low64G if entry.min_ram_gb <= 64 => FitStatus::Yes,
+        MemoryClass::Mid96G | MemoryClass::Low64G | MemoryClass::Small => FitStatus::No,
         MemoryClass::Unknown => FitStatus::Unknown,
     }
 }
@@ -307,21 +316,26 @@ pub fn resolve_pull_spec(raw: &str) -> Option<(RepoSpec, Option<&'static Catalog
     })
 }
 
-/// Return the default recommended catalog entries suitable for guided setup on `host`.
+/// The setup list of a 64 GB machine, best choice first (synced with `tools/crucible_cli/packs.py::PICKS`).
+pub const PICKS_64: &[&str] = &["qwen4", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10"];
+/// The setup list of a 96 GB machine.
+pub const PICKS_96: &[&str] = &[
+    "nemochonk", "qwen4", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05", "inkling2-5.10", "flash-next-96g",
+];
+/// The setup list of a 128 GB machine.
+pub const PICKS_128: &[&str] = &[
+    "nemochonk", "qwen4", "glm5", "deepseek", "flash-next", "inkling2", "muse-glimmer", "qwen4-4.5", "qwen4-5.05",
+    "inkling2-5.10", "flash-next-96g", "flash-next-4.18", "glm5-91g", "deepseek-1017",
+];
+
+/// Return the catalog entries that guided setup offers on `host`, best choice first.
 pub fn setup_picks(host: &HostMemory) -> Vec<&'static CatalogEntry> {
-    let mut picks = Vec::new();
-    for entry in CATALOG {
-        let is_pick = match host.class {
-            MemoryClass::Mid96G | MemoryClass::Small => {
-                (entry.default_pick && entry.min_ram_gb <= 96) || entry.alias == "flash-next-96g"
-            }
-            _ => entry.default_pick,
-        };
-        if is_pick {
-            picks.push(entry);
-        }
-    }
-    picks
+    let aliases = match host.class {
+        MemoryClass::Low64G | MemoryClass::Small => PICKS_64,
+        MemoryClass::Mid96G => PICKS_96,
+        MemoryClass::Full128G | MemoryClass::Unknown => PICKS_128,
+    };
+    aliases.iter().filter_map(|alias| find_alias(alias)).collect()
 }
 
 /// Inspect whether `entry` has a complete snapshot in `cache_dir`.
@@ -419,28 +433,23 @@ pub struct LocalCheckpoint {
 
 /// Detect the Crucible model family from the local model metadata.
 pub fn detect_checkpoint_family(dir: &Path) -> Option<&'static str> {
-    if super::nemochonk::is_nano(dir) {
-        return Some("nemochonk");
+    match super::family::detect_family(dir) {
+        super::family::FamilyId::Unknown => None,
+        fam => Some(fam.caps().plugin_name),
     }
-    if formats::is_deepseekv41(dir) {
-        return Some("deepseekv41");
+}
+
+fn resolve_catalog_family(dir: &Path, family: &str) -> super::family::FamilyId {
+    use super::family::{detect_family, FamilyId, FAMILY_CAPABILITIES};
+    let detected = detect_family(dir);
+    if detected != FamilyId::Unknown && detected.caps().plugin_name == family {
+        return detected;
     }
-    if formats::is_glm5next(dir) {
-        return Some("glm5next");
-    }
-    if formats::is_inkling2(dir) {
-        return Some("inkling2");
-    }
-    if formats::is_hy4(dir) {
-        return Some("hy4");
-    }
-    if formats::is_qwen4(dir) {
-        return Some("qwen4");
-    }
-    if formats::is_flashnext(dir) {
-        return Some("flashnext");
-    }
-    None
+    FAMILY_CAPABILITIES
+        .iter()
+        .find(|c| c.id != FamilyId::Unknown && c.plugin_name == family)
+        .map(|c| c.id)
+        .unwrap_or(FamilyId::Unknown)
 }
 
 fn has_mtp_assets(dir: &Path, family: &str) -> bool {
@@ -470,12 +479,16 @@ fn has_mtp_assets(dir: &Path, family: &str) -> bool {
 }
 
 /// Positively verify that a local checkpoint has runnable vision assets for its family.
-fn has_vision_assets(dir: &Path, family: &str) -> bool {
-    match family {
-        "inkling2" | "hy4" => false,
-        "nemochonk" => super::nemochonk::is_nano(dir),
-        "deepseekv41" => formats::deepseekv41_config(dir).is_ok_and(|c| c.has_vision),
-        "qwen4" | "flashnext" | "glm5next" => {
+fn has_vision_assets(dir: &Path, fam: super::family::FamilyId) -> bool {
+    use super::family::{FamilyId, VisionTemplate};
+    if fam == FamilyId::Unknown {
+        return false;
+    }
+    match fam.caps().vision_template {
+        VisionTemplate::None | VisionTemplate::Hy4 => false,
+        VisionTemplate::NemoChonk => super::nemochonk::is_nano(dir),
+        VisionTemplate::DeepseekV41 => formats::deepseekv41_config(dir).is_ok_and(|c| c.has_vision),
+        VisionTemplate::Qwen | VisionTemplate::FlashNext | VisionTemplate::Glm5Next => {
             if formats::tower_fault(dir).is_some() {
                 return false;
             }
@@ -500,23 +513,25 @@ fn has_vision_assets(dir: &Path, family: &str) -> bool {
             }
             false
         }
-        _ => false,
     }
 }
 
 /// Inspect built-in and sidecar modifiers available for a local checkpoint.
 pub fn detect_modifiers(dir: &Path, family: &str) -> Vec<String> {
+    use super::family::FamilyId;
+    let fam = resolve_catalog_family(dir, family);
     let mut mods = Vec::new();
-    if (family == "qwen4" && formats::is_qwen4_moe(dir)) || family == "flashnext" || family == "nemochonk" {
+    if fam.caps().has_ple_table || fam == FamilyId::NemoChonk {
         mods.push("-prime".into());
     }
     if has_mtp_assets(dir, family) {
         mods.push("MTP".into());
     }
-    if has_vision_assets(dir, family) {
+    if has_vision_assets(dir, fam) {
         mods.push("--vision".into());
     }
     if dir.join("ngram_embedding.safetensors").is_file()
+        || (fam == FamilyId::DeepseekV41 && dir.join("external_engram.json").is_file())
         || fs::read_dir(dir).ok().is_some_and(|rd| {
             rd.flatten().any(|e| {
                 e.file_name()
@@ -525,7 +540,7 @@ pub fn detect_modifiers(dir: &Path, family: &str) -> Vec<String> {
             })
         })
     {
-        mods.push(if family == "deepseekv41" { "NVMe Engram" } else { "PLE-host" }.into());
+        mods.push(if fam == FamilyId::DeepseekV41 { "NVMe Engram" } else { "PLE-host" }.into());
     }
     if dir.join("adapter_model.safetensors").is_file() {
         mods.push("--lora".into());
@@ -859,11 +874,15 @@ mod tests {
             let spec = entry.repo_spec();
             assert!(!spec.org.is_empty() && !spec.repo.is_empty() && !spec.revision.is_empty());
             assert_eq!(hf_hub::parse_repo_spec(&entry.repo_display()), Some(spec));
-            assert!(entry.disk_gb > 0 && entry.min_ram_gb >= 96);
+            assert!(entry.disk_gb > 0 && [64, 96, 128].contains(&entry.min_ram_gb));
         }
-        for fam in ["qwen4", "flashnext", "inkling2", "glm5next", "deepseekv41", "nemochonk"] {
+        for fam in ["qwen4", "flashnext", "inkling2", "muse_glimmer", "glm5next", "deepseekv41", "nemochonk"] {
             assert!(families.contains(fam), "missing family {fam}");
         }
+        let mg_dir = temp_dir("detect_mg");
+        fs::write(mg_dir.join("config.json"), r#"{"model_type":"muse_glimmer"}"#).unwrap();
+        assert_eq!(detect_checkpoint_family(&mg_dir), Some("muse_glimmer"));
+        let _ = fs::remove_dir_all(&mg_dir);
     }
 
     #[test]
@@ -1028,6 +1047,14 @@ mod tests {
         assert!(!ds_text_mods.contains(&"PLE-host".to_string()), "{ds_text_mods:?}");
         assert!(!ds_text_mods.contains(&"--vision".to_string()), "{ds_text_mods:?}");
 
+        let ds_ext = local.join("ds-ext");
+        fs::create_dir_all(&ds_ext).unwrap();
+        fs::write(ds_ext.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        fs::write(ds_ext.join("external_engram.json"), r#"{"weight_map":{}}"#).unwrap();
+        let ds_ext_mods = detect_modifiers(&ds_ext, "deepseekv41");
+        assert!(ds_ext_mods.contains(&"NVMe Engram".to_string()), "{ds_ext_mods:?}");
+        assert!(!ds_ext_mods.contains(&"PLE-host".to_string()), "{ds_ext_mods:?}");
+
         let ds_vis = local.join("ds-vis");
         fs::create_dir_all(&ds_vis).unwrap();
         fs::write(
@@ -1060,6 +1087,21 @@ mod tests {
             class: MemoryClass::Small,
         };
         assert!(setup_picks(&small).iter().all(|e| e.min_ram_gb <= 96));
+        assert!(CATALOG.iter().all(|e| fits_host(e, &small) == FitStatus::No));
+
+        // Each class offers only models that fit, in the approved order.
+        for (gib, class, picks) in [
+            (61, MemoryClass::Low64G, PICKS_64),
+            (93, MemoryClass::Mid96G, PICKS_96),
+            (125, MemoryClass::Full128G, PICKS_128),
+        ] {
+            let host = HostMemory { mem_total_kb: Some(gib << 20), class, ..small.clone() };
+            assert_eq!(super::super::uma_fit::classify_mem_kb(host.mem_total_kb), class);
+            let got: Vec<&str> = setup_picks(&host).iter().map(|e| e.alias).collect();
+            assert_eq!(got, picks);
+            let fitting = CATALOG.iter().filter(|e| fits_host(e, &host) == FitStatus::Yes).count();
+            assert_eq!(fitting, picks.len(), "{class:?}");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

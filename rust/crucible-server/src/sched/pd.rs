@@ -54,11 +54,11 @@ fn invalid() -> io::Error {
     io::Error::other("PD control protocol failure")
 }
 fn supports_model(arch: &str, vocab: i64, layers: i64, hidden: i64) -> bool {
-    vocab == 248320 && matches!((arch, layers, hidden), ("qwen4_moe", 40, 2048) | ("qwen4_exp", 48, 2560))
+    super::family_policy::SchedFamilyPolicy::from_arch(arch).supports_pd_geometry(vocab, layers, hidden)
 }
 pub(super) fn validate_model(config: &super::backend::EngineConfig) -> SchedResult<()> {
     let m = &config.model;
-    if !config.model_reported || !supports_model(&m.arch, m.vocab, m.layers, m.hidden) {
+    if !config.model_reported || !config.policy().supports_pd_geometry(m.vocab, m.layers, m.hidden) {
         return Err(super::error::SchedError::protocol("PD requires a supported Qwen batch engine."));
     }
     Ok(())
@@ -885,6 +885,20 @@ fn local_reason(r: &Request, mtp: bool, sampled: bool) -> Option<&'static str> {
     None
 }
 
+fn dispatch_local_reason(
+    r: &Request,
+    mtp: bool,
+    sampled: bool,
+    fields: &crucible_chat::Dict,
+    is_continuation: bool,
+) -> Option<&'static str> {
+    if is_continuation {
+        return Some("continuation");
+    }
+    local_reason(r, mtp, sampled)
+        .or_else(|| (!sampled && fields.contains_key("thinking_dry")).then_some("sampled_disabled"))
+}
+
 #[cfg(test)]
 fn eligible(r: &Request, mtp: bool, sampled: bool) -> bool {
     local_reason(r, mtp, sampled).is_none()
@@ -894,11 +908,19 @@ fn eligible(r: &Request, mtp: bool, sampled: bool) -> bool {
 // when max_tokens > 1, even though the producer never samples a token.
 fn prepare_source(fields: &crucible_chat::Dict, ids: &[i64], spec: i64) -> (Payload, usize) {
     let mut source = fields.clone();
+    let has_thinking_dry = fields.contains_key("thinking_dry");
+    if has_thinking_dry {
+        // DRY history is empty during prompt prefill; strip thinking-only fields from the producer.
+        for key in ["thinking_dry", "in_thinking", "think_end_id"] {
+            source.shift_remove(key);
+        }
+    }
     // A producer never owns the draw. Keep seed and penalty history solely
     // on the decoder, including when a stale hit retries through prepare_job.
-    if [("temperature", 0.), ("presence_penalty", 0.), ("frequency_penalty", 0.), ("repetition_penalty", 1.)]
-        .iter()
-        .any(|(name, neutral)| crate::pyval::as_f64(fields.get(*name)).is_some_and(|v| v != *neutral))
+    if has_thinking_dry
+        || [("temperature", 0.), ("presence_penalty", 0.), ("frequency_penalty", 0.), ("repetition_penalty", 1.)]
+            .iter()
+            .any(|(name, neutral)| crate::pyval::as_f64(fields.get(*name)).is_some_and(|v| v != *neutral))
     {
         for key in [
             "seed",
@@ -1003,8 +1025,7 @@ impl Router {
         if config.admission.fenced.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
-        let reason =
-            if opts.after.is_some() { Some("continuation") } else { local_reason(r, self.mtp, config.sampled) };
+        let reason = dispatch_local_reason(r, self.mtp, config.sampled, &job.payload.fields, opts.after.is_some());
         if let Some(reason) = reason {
             self.report_local(reason);
             return Ok(());
@@ -1327,6 +1348,8 @@ fn prepare_mode(
     })();
     if let Err(error) = prepared {
         if !fatal(&error) {
+            // A refused commit leaves the lanes open and empty. The engine then reports a failed transfer and no fence,
+            // so the decoder keeps remote prefill on.
             let status = if transport == Transport::Usb && is_fenced(&error) { FENCED } else { REFUSED };
             let _ = send(s, &status_frame(key, &nonce, &tag, status), Instant::now() + HANDSHAKE, &mut || false);
         }
@@ -1733,6 +1756,94 @@ echo '{"event":"batch_end","op":"close"}'
         assert!(matches!(job.payload.fields.get("seed"), Some(Value::Int(42))));
         assert_eq!(crate::pyval::as_f64(job.payload.fields.get("temperature")), Some(0.7));
         assert!(!job.payload.fields.contains_key("pd_ticket"));
+    }
+
+    // The commit refusal of the receiver reaches this side as a failed transfer. It must cost only one request, also
+    // when the client left and caused it.
+    #[test]
+    fn usb4_refused_commit_keeps_remote_prefill() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Commands(Arc<AtomicBool>);
+        impl Write for Commands {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if String::from_utf8_lossy(bytes).contains("prefill") {
+                    self.0.store(true, Ordering::Release);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for client_leaves in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut cfg = loopback_config(&listener);
+            cfg.transport = Transport::Usb;
+            let key = cfg.key.clone();
+            let router = Router { config: Some(cfg.clone()), ..Default::default() };
+            let started = Arc::new(AtomicBool::new(false));
+            let mut commands = Commands(started.clone());
+            let producer = std::thread::spawn(move || {
+                let mut events = br#"{"event":"opened","request_id":1}
+{"event":"batch_end","op":"open"}
+{"event":"error","request_id":1,"recoverable":true,"error":"PD transfer failed"}
+{"event":"batch_end","op":"prefill"}
+{"event":"opened","request_id":1}
+{"event":"batch_end","op":"open"}
+{"event":"batch_end","op":"prefill","cursor":3}
+{"event":"batch_end","op":"close"}
+"#
+                .as_slice();
+                let mut serve = || {
+                    let mut stream = listener.accept().unwrap().0;
+                    prepare_mode(&mut stream, &key, false, 6, &mut commands, &mut events, Transport::Usb)
+                };
+                let refused = serve().unwrap_err();
+                assert!(!is_fenced(&refused) && !fatal(&refused), "{refused}");
+                serve().unwrap();
+            });
+            let ids = [1, 2, 3];
+            let new_job = || {
+                let fields = crate::dict! {"spec"=>0,"cache_control"=>"auto","max_tokens"=>8};
+                let (payload, _) = Payload::prepare(fields, &ids);
+                SchedJob::with_prompt(super::super::job::JobParts::new(payload.fields, 0.), payload.prompt)
+            };
+            let until = Instant::now() + Duration::from_secs(5);
+            let attempt = |job: &SchedJob, gone: &mut dyn FnMut() -> bool| {
+                std::thread::scope(|scope| {
+                    let worker = scope.spawn(|| loop {
+                        if let Some(Control::Reserve { ticket, reply, .. }) = router.control() {
+                            reply.send(Some(true)).unwrap();
+                            break ticket;
+                        }
+                        assert!(Instant::now() < until);
+                        std::thread::sleep(Duration::from_millis(2));
+                    });
+                    let prepared = cfg.prepare_job(job, &ids, 0, 3, gone);
+                    (prepared, worker.join().unwrap())
+                })
+            };
+            let job = new_job();
+            let (prepared, grant) = attempt(&job, &mut || client_leaves && started.load(Ordering::Acquire));
+            if client_leaves {
+                assert!(prepared.is_err(), "a client that left gets no local prefill");
+            } else {
+                assert!(prepared.unwrap().is_none(), "a refused transfer uses local prefill");
+            }
+            assert!(matches!(router.control(), Some(Control::Cancel(ticket)) if ticket == grant));
+            assert!(router.control().is_none() && lock(&job.pd_lease).is_none());
+            assert!(!cfg.admission.fenced.load(Ordering::Acquire), "a refusal is not a fence");
+            {
+                let queue = lock(&cfg.admission.queue);
+                assert!(queue.grants.is_empty() && queue.tickets.is_empty() && queue.retry_after.is_none());
+            }
+            let next = new_job();
+            let (prepared, grant) = attempt(&next, &mut || false);
+            let ticket = prepared.unwrap().expect("the next request uses remote prefill").fields.get("pd_ticket").cloned();
+            assert_eq!(ticket.as_ref().and_then(Value::as_str), Some(grant.as_str()));
+            assert!(lock(&next.pd_lease).is_some() && !cfg.admission.fenced.load(Ordering::Acquire));
+            producer.join().unwrap();
+        }
     }
 
     #[test]
@@ -2693,6 +2804,46 @@ open(sys.argv[0]+".received","w").write(str(fds))
             assert!(validate_payload(&text.replace("[1,2,3]", bad), false).is_err());
         }
         assert!(validate_payload(&text.replace("aaaa", "????"), false).is_err());
+    }
+
+    #[test]
+    fn thinking_dry_strips_from_pd_producer_and_requires_pd_sampled() {
+        // H1 regression: default thinking chat injects thinking_dry/in_thinking/think_end_id.
+        // prepare_source must strip them and enable pd_full_logits=1 so remote prefill stays active.
+        for temp in [0.0f64, 0.7] {
+            let fields = crate::dict! {
+                "spec" => 0i64,
+                "max_tokens" => 128i64,
+                "temperature" => temp,
+                "top_k" => 20i64,
+                "seed" => 7i64,
+                "cache_control" => "auto",
+                "pd_ticket" => "a".repeat(64),
+                "in_thinking" => 1i64,
+                "think_end_id" => 248069i64,
+                "thinking_dry" => crate::thinking_loop::thinking_dry_spec()
+            };
+            let (source, _) = prepare_source(&fields, &[1, 2, 3], 0);
+            assert!(!source.fields.contains_key("thinking_dry"));
+            assert!(!source.fields.contains_key("in_thinking"));
+            assert!(!source.fields.contains_key("think_end_id"));
+            assert!(matches!(source.fields.get("pd_full_logits"), Some(Value::Int(1))));
+            assert!(matches!(source.fields.get("temperature"), Some(Value::Float(t)) if *t == 0.0));
+            let encoded = source.prompt.as_ref().unwrap().line();
+            assert_eq!(validate_payload(encoded, false).unwrap(), 3);
+        }
+
+        // Router dispatch requires --pd-sampled when thinking_dry is present.
+        let req = crate::request::Request::new("chat", "crucible", 16, 0);
+        let mut dry_fields = crate::dict! {
+            "thinking_dry" => crate::thinking_loop::thinking_dry_spec(),
+            "in_thinking" => 1i64,
+            "think_end_id" => 248069i64
+        };
+        assert_eq!(dispatch_local_reason(&req, false, false, &dry_fields, false), Some("sampled_disabled"));
+        assert_eq!(dispatch_local_reason(&req, false, true, &dry_fields, false), None);
+        dry_fields.clear();
+        assert_eq!(dispatch_local_reason(&req, false, false, &dry_fields, false), None);
     }
     #[test]
     fn capacity_error_is_request_local_and_drains_its_boundary() {

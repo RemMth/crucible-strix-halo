@@ -15,6 +15,7 @@
 namespace crucible {
 constexpr int kTileRm = 12;                         // row tiles per item: tile_rows 192
 constexpr int kTileRows = 16 * kTileRm;
+constexpr int kPcRingUnits = 16;
 constexpr int kTileFxLead = 32;
 inline int PrefillTileFxLead() { return kTileFxLead; }
 inline bool PrefillMoeTileShape(PrefillGemmShape g, bool half_pd, int kmax) {
@@ -915,7 +916,7 @@ __device__ __forceinline__ void TileDownItem(const Exl3GemmJob& j, const Exl3Gem
 
 // Down items of 192 rows x 128 columns (PrefillDownItems with tile_rows 192), 8 waves. MUT: bench only.
 template <int KMAX, int MUT = 0>
-__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(8))))
 PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
   constexpr int kDownLdsWords = (MUT == 0) ? kTileCleanTotalWords : TileLoopWords(1);
   __shared__ __attribute__((aligned(16))) uint32_t lds[kDownLdsWords];
@@ -1034,7 +1035,7 @@ __device__ __forceinline__ void PrefillFxIdle() {
 // i_gu[2g + 1] (waves 8-15) of the same 192 rows x 128 columns; an X claim takes 4 X items (one per 128-thread
 // group). waves_per_eu(8): at most 192 VGPRs, so 2 blocks of 16 waves fit a WGP.
 template <int KMAX, int MUT = 0>
-__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8)))
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(8))))
 PrefillMoeTilePairKernel(PrefillMoe a, int lead) {
   constexpr int per = kMoeGuGroups / kMoeNb;  // pairs per unit
   __shared__ __attribute__((aligned(16))) uint32_t lds[kTilePairWords];
@@ -1165,7 +1166,6 @@ struct PcNoXProd {
 // 16-unit MALL-resident ring buffer for xg/xu on Qwen4 (16 * 2 * 192 * 2048 * 2 B = 24 MiB <= 32 MiB MALL).
 // Eliminates ~128 GB of dead dirty xg/xu DRAM writebacks across 40 layers at 43K while staying 100% bit-exact.
 // Low 16 bits of fx_ready[u] count completed X items (<= 24); high 16 bits count completed G pairs (<= per = 4).
-constexpr int kPcRingUnits = 16;
 constexpr int kPcRingLead = 48;  // up to 2 full 192-row units ahead; clamped per-unit by ring_xcap at u + 3 (< 16)
 static_assert((size_t)kPrefillMoeTileRows * kSlots * kHidden >= (size_t)kPcRingUnits * 2 * kTileRows * kHidden,
               "xg buffer must fit the 16-unit ring for every tile-path launch");
@@ -1207,7 +1207,7 @@ __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, in
   for (int i = 0; i < 4; ++i) {
     const int l = rg * 16 + wave * 4 + i;
     const bool live = l < M;
-    const int r = PrefillUniform(live ? (shared ? l : a.dispatch.pairs[off + l] / kTopK) : 0);
+    const int r = PrefillUniform(live ? (shared ? l : a.dispatch.row_ids[off + l]) : 0);
     xo[i] = live ? (uint32_t)r * kHidden * 2 : 0x80000000u;
     ro[i] = live ? (uint32_t)(l - m0) * 32 : 0x80000000u;
   }
@@ -1877,7 +1877,7 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
           xp.sg = *reinterpret_cast<const uint2*>(PrefillUniform(a.gu[e * 2].suh) + cb * 128 + lane * 4);
           xp.su = *reinterpret_cast<const uint2*>(PrefillUniform(a.gu[e * 2 + 1].suh) + cb * 128 + lane * 4);
         } else if (t < L) {
-          rows[t] = e == kExperts ? tt.m0 + t : a.dispatch.pairs[PrefillUniform(a.dispatch.offsets[e]) + tt.m0 + t] / kTopK;
+          rows[t] = e == kExperts ? tt.m0 + t : a.dispatch.row_ids[PrefillUniform(a.dispatch.offsets[e]) + tt.m0 + t];
         }
       }
     }
@@ -1962,7 +1962,7 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
 
 // waves_per_eu(10): at most 144 VGPRs (the 24-VGPR granule), so 2 blocks of 20 waves fit a WGP.
 template <int KMAX, int MUT = 0, int XD = kPcXDist, int D = kPcDepth, int PRIO = kPcPrio>
-__global__ void __launch_bounds__(32 * kPcPairWaves) __attribute__((amdgpu_waves_per_eu(10)))
+__global__ void __launch_bounds__(32 * kPcPairWaves) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(10))))
 PrefillMoePcPairKernel(PrefillMoe a, int lead) {
   __shared__ __attribute__((aligned(16))) uint32_t lds[kTilePairWords + kPcRowWords];
   __shared__ int claim;
@@ -1974,7 +1974,7 @@ PrefillMoePcPairKernel(PrefillMoe a, int lead) {
 // (the 24-VGPR granule) for the 192 accumulators. Default X distance 0: the producers run no X transform (the X claims do all X items).
 constexpr int kPcFatXDist = 0;
 template <int KMAX, int MUT = 0, int XD = kPcFatXDist, int D = kPcDepth, int PRIO = kPcPrio>
-__global__ void __launch_bounds__(32 * kFatPairWaves) __attribute__((amdgpu_waves_per_eu(6)))
+__global__ void __launch_bounds__(32 * kFatPairWaves) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(6))))
 PrefillMoePcFatPairKernel(PrefillMoe a, int lead) {
   __shared__ __attribute__((aligned(16))) uint32_t lds[kTilePairWords + kPcRowWords];
   __shared__ int claim;
@@ -2027,7 +2027,7 @@ __device__ __forceinline__ void PcFatDownItem(const Exl3GemmJob& j, const Exl3Ge
 // Between items no block barrier is needed: a consumer's last fragment reads are before the last k-step barrier,
 // which the producers also take before the next item's prologue writes slot 0. The consumer epilogue uses no LDS.
 template <int KMAX, int MUT = 0, int D = kPcDepth, int PRIO = kPcPrio>
-__global__ void __launch_bounds__(32 * kPcDownWaves) __attribute__((amdgpu_waves_per_eu(10)))
+__global__ void __launch_bounds__(32 * kPcDownWaves) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(10))))
 PrefillMoePcDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
   __shared__ __attribute__((aligned(16))) uint32_t lds[TileLoopWords(1)];
   const int n = PrefillUniform(*count);
@@ -2086,7 +2086,7 @@ __device__ __forceinline__ void PcFatDownLoop(const Exl3GemmJob* jobs, const Exl
   }
 }
 template <int KMAX, int MUT = 0, int D = kPcDepth, int PRIO = kPcPrio>
-__global__ void __launch_bounds__(32 * kFatDownWaves) __attribute__((amdgpu_waves_per_eu(6)))
+__global__ void __launch_bounds__(32 * kFatDownWaves) __attribute__((amdgpu_waves_per_eu(PrefillMinWaves(6))))
 PrefillMoePcFatDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
   __shared__ __attribute__((aligned(16))) uint32_t lds[TileLoopWords(1)];
   const int n = PrefillUniform(*count);

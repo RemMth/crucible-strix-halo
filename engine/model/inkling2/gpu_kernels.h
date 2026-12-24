@@ -5,6 +5,7 @@
 
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
+#include "../../runtime/dflash_tree.h"
 #include "gpu_arena.h"
 #include "gpu_attention_wave.h"
 #include "gpu_message_gate.h"
@@ -12,6 +13,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace crucible::inkling2 {
@@ -20,6 +22,17 @@ inline constexpr int kMaxAttnResBlocks = 5;  // MaxBlockStates(4) + 1 current hi
 inline constexpr int kMaxMoeExperts = 128;
 inline constexpr int kMaxHeadDim = 128;
 inline constexpr int kMaxSconvK = 8;
+
+// Separate instantiations keep tree lookups out of serial and graph launches.
+struct SerialRows {
+  __device__ int Depth(int t) const { return t; }
+  __device__ int History(int t, int lag) const { return t - lag; }
+};
+struct BranchRows {
+  const dflash::TreePaths* paths;
+  __device__ int Depth(int t) const { return paths->depth[t]; }
+  __device__ int History(int t, int lag) const { return paths->History(t, lag); }
+};
 
 __device__ __forceinline__ float DevRoundBf16(float f) {
   const uint32_t u = __float_as_uint(f);
@@ -32,6 +45,12 @@ __device__ __forceinline__ float DevRoundBf16(float f) {
 
 __device__ __forceinline__ float DevMaybeBf16(float f, bool enabled) {
   return enabled ? DevRoundBf16(f) : f;
+}
+
+// Every KV writer stores through these. The BF16 form keeps the high half of the rounded word and needs rounding on.
+__device__ __forceinline__ void StoreKv(float* p, float x, bool bf16_act) { *p = DevMaybeBf16(x, bf16_act); }
+__device__ __forceinline__ void StoreKv(uint16_t* p, float x, bool) {
+  *p = uint16_t(__float_as_uint(DevRoundBf16(x)) >> 16);
 }
 
 // A replayed HIP graph keeps its kernel arguments. Graph launches pass the
@@ -431,17 +450,18 @@ inline void LaunchInklingAttnPrep(const InklingAttnPrepParams& p, hipStream_t st
 // For R > 1, caller launches InklingUpdateConvRingKernel right after (race-free).
 // For SWA multi-token batches (write_linear_chunk == true), writes post-conv K/V to
 // workspace chunk buffers [n_tokens, kv_dim] instead of overwriting the KV ring in place.
+template <class Kv = float, class Rows = SerialRows>
 __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     const float* __restrict__ k_lin, const float* __restrict__ v_lin,
     const float* __restrict__ k_in, const float* __restrict__ v_in,
     const float* __restrict__ k_sconv_w, const float* __restrict__ k_sconv_dyn,
     const float* __restrict__ v_sconv_w, const float* __restrict__ v_sconv_dyn,
     float* __restrict__ conv_k_ring, float* __restrict__ conv_v_ring,
-    float* __restrict__ kv_k_dst, float* __restrict__ kv_v_dst,
+    Kv* __restrict__ kv_k_dst, Kv* __restrict__ kv_v_dst,
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int kv_heads, int head_dim, int hidden, int sconv_k,
     int kv_cap, bool is_full, bool write_linear_chunk, float qk_l2_clip, float eps, bool bf16_act,
     float* __restrict__ stage_conv_k = nullptr, float* __restrict__ stage_conv_v = nullptr,
-    int chunk_pitch = 0) {
+    int chunk_pitch = 0, Rows rows = {}) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
@@ -484,12 +504,13 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
       float acc_k = xk0 * (k_sconv_w[size_t(c)] + s_dyn_k[0]);
       float acc_v = xv0 * (v_sconv_w[size_t(c)] + s_dyn_v[0]);
       for (int lag = 1; lag < sconv_k; ++lag) {
-        const float xkl = (t >= lag)
-                              ? k_lin[size_t(t - lag) * size_t(kv_dim) + size_t(c)]
-                              : conv_k_ring[size_t(hist_len - (lag - t)) * size_t(kv_dim) + size_t(c)];
-        const float xvl = (t >= lag)
-                              ? v_lin[size_t(t - lag) * size_t(kv_dim) + size_t(c)]
-                              : conv_v_ring[size_t(hist_len - (lag - t)) * size_t(kv_dim) + size_t(c)];
+        const int src = rows.History(t, lag);
+        const float xkl = (src >= 0)
+                              ? k_lin[size_t(src) * size_t(kv_dim) + size_t(c)]
+                              : conv_k_ring[size_t(hist_len + src) * size_t(kv_dim) + size_t(c)];
+        const float xvl = (src >= 0)
+                              ? v_lin[size_t(src) * size_t(kv_dim) + size_t(c)]
+                              : conv_v_ring[size_t(hist_len + src) * size_t(kv_dim) + size_t(c)];
         acc_k += xkl * (k_sconv_w[size_t(lag) * size_t(kv_dim) + size_t(c)] + s_dyn_k[lag]);
         acc_v += xvl * (v_sconv_w[size_t(lag) * size_t(kv_dim) + size_t(c)] + s_dyn_v[lag]);
       }
@@ -502,12 +523,13 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
       float acc_k = xk0 * wk[sconv_k - 1];
       float acc_v = xv0 * wv[sconv_k - 1];
       for (int lag = 1; lag < sconv_k; ++lag) {
-        const float xkl = (t >= lag)
-                              ? k_lin[size_t(t - lag) * size_t(kv_dim) + size_t(c)]
-                              : conv_k_ring[size_t(hist_len - (lag - t)) * size_t(kv_dim) + size_t(c)];
-        const float xvl = (t >= lag)
-                              ? v_lin[size_t(t - lag) * size_t(kv_dim) + size_t(c)]
-                              : conv_v_ring[size_t(hist_len - (lag - t)) * size_t(kv_dim) + size_t(c)];
+        const int src = rows.History(t, lag);
+        const float xkl = (src >= 0)
+                              ? k_lin[size_t(src) * size_t(kv_dim) + size_t(c)]
+                              : conv_k_ring[size_t(hist_len + src) * size_t(kv_dim) + size_t(c)];
+        const float xvl = (src >= 0)
+                              ? v_lin[size_t(src) * size_t(kv_dim) + size_t(c)]
+                              : conv_v_ring[size_t(hist_len + src) * size_t(kv_dim) + size_t(c)];
         acc_k += xkl * wk[sconv_k - 1 - lag];
         acc_v += xvl * wv[sconv_k - 1 - lag];
       }
@@ -537,8 +559,8 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     const int pos = pos0 + t;
     const int idx = write_linear_chunk ? t : (is_full ? pos : (pos % kv_cap));
     const int pitch = write_linear_chunk && chunk_pitch ? chunk_pitch : kv_dim;
-    kv_k_dst[size_t(idx) * pitch + c] = DevMaybeBf16(kval * k_mult, bf16_act);
-    kv_v_dst[size_t(idx) * pitch + c] = DevMaybeBf16(vval * v_inv, bf16_act);
+    StoreKv(kv_k_dst + size_t(idx) * pitch + c, kval * k_mult, bf16_act);
+    StoreKv(kv_v_dst + size_t(idx) * pitch + c, vval * v_inv, bf16_act);
   }
 }
 
@@ -546,9 +568,10 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
 // Kernel 3c: Race-free commit of last min(n_tokens, kv_cap) staged SWA tokens to ring
 // ---------------------------------------------------------------------------
 // Grid: ((kv_dim + 255) / 256, keep), Block: 256. keep <= kv_cap guarantees distinct ring slots.
+template <class Kv = float>
 __global__ void __launch_bounds__(256) InklingCommitSwaChunkKernel(
-    const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
-    float* __restrict__ kv_k_cache, float* __restrict__ kv_v_cache,
+    const Kv* __restrict__ k_chunk, const Kv* __restrict__ v_chunk,
+    Kv* __restrict__ kv_k_cache, Kv* __restrict__ kv_v_cache,
     int pos_arg, const int* __restrict__ pos_dev, int start_t, int keep, int kv_dim, int kv_cap, int chunk_pitch = 0) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int c = blockIdx.x * 256 + threadIdx.x;
@@ -588,20 +611,21 @@ __global__ void __launch_bounds__(256) InklingUpdateConvRingKernel(
 // Kernel 4: InklingQRelClipKernel (Q ScaledL2Clip+LogScale, Rel+rel_proj, sink_proj)
 // ---------------------------------------------------------------------------
 // Grid: (q_heads, R), Block: 256. With rel_out, writes the clipped rel [R, q_heads, d_rel] instead of bias_table.
+template<class Rows = SerialRows>
 __global__ void __launch_bounds__(256) InklingQRelClipKernel(
     float* __restrict__ q_lin, const float* __restrict__ rel_lin, const float* __restrict__ q_in,
     const float* __restrict__ q_clip_s, const float* __restrict__ rel_clip_s,
     const float* __restrict__ rel_proj, const float* __restrict__ sink_proj,
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int q_heads, int head_dim, int d_rel, int rel_ext,
     int hidden, bool is_full, float qk_l2_clip, float rel_l2_clip, float n_floor, float alpha, bool bf16_act,
-    float* __restrict__ bias_table, float* __restrict__ sinks, float* __restrict__ rel_out = nullptr) {
+    float* __restrict__ bias_table, float* __restrict__ sinks, float* __restrict__ rel_out = nullptr, Rows rows = {}) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
   if (h >= q_heads || t >= n_tokens) return;
   const int tid = threadIdx.x;
 
-  const int pos = pos0 + t;
+  const int pos = pos0 + rows.Depth(t);
   const float tau = is_full ? (1.0f + alpha * logf(fmaxf(1.0f, float(pos + 1) / n_floor))) : 1.0f;
 
   __shared__ float s_red[8];
@@ -655,15 +679,15 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
 // Grid: (q_heads, R), Block: 256 (8 waves x 32 lanes). Supports head_dim <= 128.
 // When k_chunk/v_chunk are non-null (SWA multi-token batch), reads pk >= pos0 from the staged
 // chunk buffer and pk < pos0 from the ring cache to avoid write races and future-token leakage.
-template <bool Mini>
+template <bool Mini, class Kv = float, class Rows = SerialRows>
 __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
-    const float* __restrict__ q, const float* __restrict__ kv_k, const float* __restrict__ kv_v,
-    const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
+    const float* __restrict__ q, const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    const std::type_identity_t<Kv>* __restrict__ k_chunk, const std::type_identity_t<Kv>* __restrict__ v_chunk,
     const float* __restrict__ bias_table, const float* __restrict__ sinks,
     const float* __restrict__ gate_lin,
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int q_heads, int kv_heads, int head_dim, int rel_ext,
     int sliding_window, int kv_cap, bool is_full, bool bf16_act,
-    float* __restrict__ attn_gated_out) {
+    float* __restrict__ attn_gated_out, Rows rows = {}) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
@@ -675,7 +699,7 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
   const int gqa = q_heads / kv_heads;
   const int kvh = h / gqa;
   const int kv_dim = kv_heads * head_dim;
-  const int pos = pos0 + t;
+  const int pos = pos0 + rows.Depth(t);
   const int k_start = is_full ? 0 : (pos - sliding_window + 1 > 0 ? pos - sliding_window + 1 : 0);
   const int n_keys = pos - k_start + 1;
   const float inv_sqrt_hd = rsqrtf(float(head_dim));
@@ -695,10 +719,18 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     const size_t stride = 8 * size_t(kv_dim);
     AttentionWave a{};
     for (int pk = k_start + wave; pk <= pos;) {
-      const auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, k_chunk != nullptr);
+      // Stop the contiguous prefix at the tree boundary, including full KV.
+      constexpr bool tree = std::is_same_v<Rows, BranchRows>;
+      auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, tree || k_chunk != nullptr);
+      if constexpr (tree) {
+        if (pk >= pos0) {
+          const int r = rows.paths->key[t][pk - pos0];
+          run = {is_full ? pos0 + r : r, 1, !is_full};
+        }
+      }
       const size_t offset = size_t(run.offset) * kv_dim + size_t(kvh) * 128;
-      const float* k = (run.staged ? k_chunk : kv_k) + offset;
-      const float* v = (run.staged ? v_chunk : kv_v) + offset;
+      const Kv* k = (run.staged ? k_chunk : kv_k) + offset;
+      const Kv* v = (run.staged ? v_chunk : kv_v) + offset;
       int i = 0;
       for (; i + 4 <= run.keys; i += 4) {
         AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
@@ -724,15 +756,18 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     for (int j = wave; j < n_keys; j += 8) {
       const int pk = k_start + j;
       const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
-      const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
-      const float* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
-      const float* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
+      if constexpr (std::is_same_v<Rows, BranchRows>) {
+        if (pk >= pos0) k_idx = (is_full ? pos0 : 0) + rows.paths->key[t][pk - pos0];
+      }
+      const Kv* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const Kv* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
 
       float dot = 0.0f;
-      if (lane < head_dim) dot += s_q[lane] * kh[lane];
-      if (lane + 32 < head_dim) dot += s_q[lane + 32] * kh[lane + 32];
-      if (lane + 64 < head_dim) dot += s_q[lane + 64] * kh[lane + 64];
-      if (lane + 96 < head_dim) dot += s_q[lane + 96] * kh[lane + 96];
+      if (lane < head_dim) dot += s_q[lane] * LoadKv(kh + lane);
+      if (lane + 32 < head_dim) dot += s_q[lane + 32] * LoadKv(kh + lane + 32);
+      if (lane + 64 < head_dim) dot += s_q[lane + 64] * LoadKv(kh + lane + 64);
+      if (lane + 96 < head_dim) dot += s_q[lane + 96] * LoadKv(kh + lane + 96);
       float sc = crucible::WaveSum(dot) * inv_sqrt_hd;
 
       const int dist = pos - pk;
@@ -743,10 +778,10 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
       const float beta = expf(sc - m_new);
       l_w = l_w * alpha + beta;
       m_w = m_new;
-      if (lane < head_dim) acc0 = acc0 * alpha + beta * vh[lane];
-      if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * vh[lane + 32];
-      if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * vh[lane + 64];
-      if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * vh[lane + 96];
+      if (lane < head_dim) acc0 = acc0 * alpha + beta * LoadKv(vh + lane);
+      if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * LoadKv(vh + lane + 32);
+      if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * LoadKv(vh + lane + 64);
+      if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * LoadKv(vh + lane + 96);
     }
 
     if (lane == 0) {
@@ -786,22 +821,25 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
 // ---------------------------------------------------------------------------
 inline constexpr int kMaxSlotBatch = 8;
 
-struct SlotBatchPtrs8 {
-  float* ptr[kMaxSlotBatch];
+template <class T>
+struct SlotPointers {
+  T* ptr[kMaxSlotBatch];
 };
+using SlotBatchPtrs8 = SlotPointers<float>;
 
 struct SlotBatchMeta8 {
   int pos[kMaxSlotBatch];
   int kv_cap[kMaxSlotBatch];
 };
 
+template <class Kv = float>
 __global__ void __launch_bounds__(256) InklingKvConvClipSlotsKernel(
     const float* __restrict__ k_lin_base, const float* __restrict__ v_lin_base,
     const float* __restrict__ k_in_base, const float* __restrict__ v_in_base,
     const float* __restrict__ k_sconv_w, const float* __restrict__ k_sconv_dyn,
     const float* __restrict__ v_sconv_w, const float* __restrict__ v_sconv_dyn,
     SlotBatchPtrs8 conv_k_rings, SlotBatchPtrs8 conv_v_rings,
-    SlotBatchPtrs8 kv_k_dsts, SlotBatchPtrs8 kv_v_dsts,
+    SlotPointers<Kv> kv_k_dsts, SlotPointers<Kv> kv_v_dsts,
     SlotBatchMeta8 meta, const int* __restrict__ pos_dev, int n_slots,
     int kv_heads, int head_dim, int hidden, int sconv_k, bool is_full,
     float qk_l2_clip, float eps, bool bf16_act) {
@@ -817,8 +855,8 @@ __global__ void __launch_bounds__(256) InklingKvConvClipSlotsKernel(
   const float* v_in = v_in_base + size_t(b) * size_t(hidden);
   float* conv_k_ring = conv_k_rings.ptr[b];
   float* conv_v_ring = conv_v_rings.ptr[b];
-  float* kv_k_dst = kv_k_dsts.ptr[b];
-  float* kv_v_dst = kv_v_dsts.ptr[b];
+  Kv* kv_k_dst = kv_k_dsts.ptr[b];
+  Kv* kv_v_dst = kv_v_dsts.ptr[b];
   const int tid = threadIdx.x;
   const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
 
@@ -896,8 +934,8 @@ __global__ void __launch_bounds__(256) InklingKvConvClipSlotsKernel(
     const float k_mult = fminf(1.0f, qk_l2_clip / (sqrtf(k_sq) + 1e-6f));
     const float v_inv = rsqrtf(v_sq / float(head_dim) + eps);
     const int idx = is_full ? pos : (pos % kv_cap);
-    kv_k_dst[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(kval * k_mult, bf16_act);
-    kv_v_dst[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(vval * v_inv, bf16_act);
+    StoreKv(kv_k_dst + size_t(idx) * size_t(kv_dim) + size_t(c), kval * k_mult, bf16_act);
+    StoreKv(kv_v_dst + size_t(idx) * size_t(kv_dim) + size_t(c), vval * v_inv, bf16_act);
   }
 }
 
@@ -955,9 +993,9 @@ __global__ void __launch_bounds__(256) InklingQRelClipSlotsKernel(
   if (tid == 0) sinks[size_t(b) * size_t(q_heads) + size_t(h)] = sink_val;
 }
 
-template <bool Mini>
+template <bool Mini, class Kv = float>
 __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
-    const float* __restrict__ q, SlotBatchPtrs8 kv_ks, SlotBatchPtrs8 kv_vs,
+    const float* __restrict__ q, SlotPointers<Kv> kv_ks, SlotPointers<Kv> kv_vs,
     const float* __restrict__ bias_table, const float* __restrict__ sinks,
     const float* __restrict__ gate_lin,
     SlotBatchMeta8 meta, const int* __restrict__ pos_dev, int n_slots,
@@ -975,8 +1013,8 @@ __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
   const int kv_dim = kv_heads * head_dim;
   const int pos = pos_dev ? pos_dev[b] : meta.pos[b];
   const int kv_cap = meta.kv_cap[b];
-  const float* kv_k = kv_ks.ptr[b];
-  const float* kv_v = kv_vs.ptr[b];
+  const Kv* kv_k = kv_ks.ptr[b];
+  const Kv* kv_v = kv_vs.ptr[b];
   const int k_start = is_full ? 0 : (pos - sliding_window + 1 > 0 ? pos - sliding_window + 1 : 0);
   const int n_keys = pos - k_start + 1;
   const float inv_sqrt_hd = rsqrtf(float(head_dim));
@@ -998,8 +1036,8 @@ __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
     for (int pk = k_start + wave; pk <= pos;) {
       const auto run = AttentionSpan(pk, pos, pos + 1, kv_cap, is_full, false);
       const size_t offset = size_t(run.offset) * kv_dim + size_t(kvh) * 128;
-      const float* k = kv_k + offset;
-      const float* v = kv_v + offset;
+      const Kv* k = kv_k + offset;
+      const Kv* v = kv_v + offset;
       int i = 0;
       for (; i + 4 <= run.keys; i += 4) {
         AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
@@ -1024,13 +1062,13 @@ __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
     for (int j = wave; j < n_keys; j += 8) {
       const int pk = k_start + j;
       const size_t k_idx = size_t(is_full ? pk : (pk % kv_cap));
-      const float* kh = kv_k + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
-      const float* vh = kv_v + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const Kv* kh = kv_k + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const Kv* vh = kv_v + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
       float dot = 0.0f;
-      if (lane < head_dim) dot += s_q[lane] * kh[lane];
-      if (lane + 32 < head_dim) dot += s_q[lane + 32] * kh[lane + 32];
-      if (lane + 64 < head_dim) dot += s_q[lane + 64] * kh[lane + 64];
-      if (lane + 96 < head_dim) dot += s_q[lane + 96] * kh[lane + 96];
+      if (lane < head_dim) dot += s_q[lane] * LoadKv(kh + lane);
+      if (lane + 32 < head_dim) dot += s_q[lane + 32] * LoadKv(kh + lane + 32);
+      if (lane + 64 < head_dim) dot += s_q[lane + 64] * LoadKv(kh + lane + 64);
+      if (lane + 96 < head_dim) dot += s_q[lane + 96] * LoadKv(kh + lane + 96);
       float sc = crucible::WaveSum(dot) * inv_sqrt_hd;
       const int dist = pos - pk;
       if (dist >= 0 && dist < rel_ext) sc += bt[dist];
@@ -1039,10 +1077,10 @@ __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
       const float beta = expf(sc - m_new);
       l_w = l_w * alpha + beta;
       m_w = m_new;
-      if (lane < head_dim) acc0 = acc0 * alpha + beta * vh[lane];
-      if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * vh[lane + 32];
-      if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * vh[lane + 64];
-      if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * vh[lane + 96];
+      if (lane < head_dim) acc0 = acc0 * alpha + beta * LoadKv(vh + lane);
+      if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * LoadKv(vh + lane + 32);
+      if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * LoadKv(vh + lane + 64);
+      if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * LoadKv(vh + lane + 96);
     }
     if (lane == 0) {
       s_m[wave] = m_w;
@@ -1079,13 +1117,14 @@ __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
 // ---------------------------------------------------------------------------
 // Multi-slot causal verification kernels for batched DFlash2 (B = 2..8, kv_rows = 2..8)
 // ---------------------------------------------------------------------------
+template <class Kv = float>
 __global__ void __launch_bounds__(256) InklingKvConvClipVerifySlotsKernel(
     const float* __restrict__ k_lin_base, const float* __restrict__ v_lin_base,
     const float* __restrict__ k_in_base, const float* __restrict__ v_in_base,
     const float* __restrict__ k_sconv_w, const float* __restrict__ k_sconv_dyn,
     const float* __restrict__ v_sconv_w, const float* __restrict__ v_sconv_dyn,
     SlotBatchPtrs8 conv_k_rings, SlotBatchPtrs8 conv_v_rings,
-    SlotBatchPtrs8 kv_k_dsts, SlotBatchPtrs8 kv_v_dsts,
+    SlotPointers<Kv> kv_k_dsts, SlotPointers<Kv> kv_v_dsts,
     SlotBatchPtrs8 stage_conv_k, SlotBatchPtrs8 stage_conv_v,
     SlotBatchMeta8 meta, int n_slots, int kv_rows,
     int kv_heads, int head_dim, int hidden, int sconv_k, bool is_full,
@@ -1105,8 +1144,8 @@ __global__ void __launch_bounds__(256) InklingKvConvClipVerifySlotsKernel(
   const float* v_in = v_in_base + size_t(row) * size_t(hidden);
   const float* conv_k_ring = conv_k_rings.ptr[b];
   const float* conv_v_ring = conv_v_rings.ptr[b];
-  float* kv_k_dst = kv_k_dsts.ptr[b];
-  float* kv_v_dst = kv_v_dsts.ptr[b];
+  Kv* kv_k_dst = kv_k_dsts.ptr[b];
+  Kv* kv_v_dst = kv_v_dsts.ptr[b];
   const int tid = threadIdx.x;
   const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
 
@@ -1185,8 +1224,8 @@ __global__ void __launch_bounds__(256) InklingKvConvClipVerifySlotsKernel(
     const float k_mult = fminf(1.0f, qk_l2_clip / (sqrtf(k_sq) + 1e-6f));
     const float v_inv = rsqrtf(v_sq / float(head_dim) + eps);
     const int idx = is_full ? (pos0 + t) : t;
-    kv_k_dst[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(kval * k_mult, bf16_act);
-    kv_v_dst[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(vval * v_inv, bf16_act);
+    StoreKv(kv_k_dst + size_t(idx) * size_t(kv_dim) + size_t(c), kval * k_mult, bf16_act);
+    StoreKv(kv_v_dst + size_t(idx) * size_t(kv_dim) + size_t(c), vval * v_inv, bf16_act);
   }
 }
 
@@ -1246,10 +1285,10 @@ __global__ void __launch_bounds__(256) InklingQRelClipVerifySlotsKernel(
   if (tid == 0) sinks[size_t(row) * size_t(q_heads) + size_t(h)] = sink_val;
 }
 
-template <bool Mini>
+template <bool Mini, class Kv = float>
 __global__ void __launch_bounds__(256) InklingAttnGatedVerifySlotsKernel(
-    const float* __restrict__ q, SlotBatchPtrs8 kv_ks, SlotBatchPtrs8 kv_vs,
-    SlotBatchPtrs8 stage_ks, SlotBatchPtrs8 stage_vs,
+    const float* __restrict__ q, SlotPointers<Kv> kv_ks, SlotPointers<Kv> kv_vs,
+    SlotPointers<Kv> stage_ks, SlotPointers<Kv> stage_vs,
     const float* __restrict__ bias_table, const float* __restrict__ sinks,
     const float* __restrict__ gate_lin,
     SlotBatchMeta8 meta, int n_slots, int kv_rows,
@@ -1270,10 +1309,10 @@ __global__ void __launch_bounds__(256) InklingAttnGatedVerifySlotsKernel(
   const int pos0 = meta.pos[b];
   const int pos = pos0 + t;
   const int kv_cap = meta.kv_cap[b];
-  const float* kv_k = kv_ks.ptr[b];
-  const float* kv_v = kv_vs.ptr[b];
-  const float* k_chunk = is_full ? nullptr : stage_ks.ptr[b];
-  const float* v_chunk = is_full ? nullptr : stage_vs.ptr[b];
+  const Kv* kv_k = kv_ks.ptr[b];
+  const Kv* kv_v = kv_vs.ptr[b];
+  const Kv* k_chunk = is_full ? nullptr : stage_ks.ptr[b];
+  const Kv* v_chunk = is_full ? nullptr : stage_vs.ptr[b];
   const int k_start = is_full ? 0 : (pos - sliding_window + 1 > 0 ? pos - sliding_window + 1 : 0);
   const int n_keys = pos - k_start + 1;
   const float inv_sqrt_hd = rsqrtf(float(head_dim));
@@ -1295,8 +1334,8 @@ __global__ void __launch_bounds__(256) InklingAttnGatedVerifySlotsKernel(
     for (int pk = k_start + wave; pk <= pos;) {
       const auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, k_chunk != nullptr);
       const size_t offset = size_t(run.offset) * kv_dim + size_t(kvh) * 128;
-      const float* k = (run.staged ? k_chunk : kv_k) + offset;
-      const float* v = (run.staged ? v_chunk : kv_v) + offset;
+      const Kv* k = (run.staged ? k_chunk : kv_k) + offset;
+      const Kv* v = (run.staged ? v_chunk : kv_v) + offset;
       int i = 0;
       for (; i + 4 <= run.keys; i += 4) {
         AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
@@ -1322,13 +1361,13 @@ __global__ void __launch_bounds__(256) InklingAttnGatedVerifySlotsKernel(
       const int pk = k_start + j;
       const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
       const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
-      const float* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
-      const float* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const Kv* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const Kv* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
       float dot = 0.0f;
-      if (lane < head_dim) dot += s_q[lane] * kh[lane];
-      if (lane + 32 < head_dim) dot += s_q[lane + 32] * kh[lane + 32];
-      if (lane + 64 < head_dim) dot += s_q[lane + 64] * kh[lane + 64];
-      if (lane + 96 < head_dim) dot += s_q[lane + 96] * kh[lane + 96];
+      if (lane < head_dim) dot += s_q[lane] * LoadKv(kh + lane);
+      if (lane + 32 < head_dim) dot += s_q[lane + 32] * LoadKv(kh + lane + 32);
+      if (lane + 64 < head_dim) dot += s_q[lane + 64] * LoadKv(kh + lane + 64);
+      if (lane + 96 < head_dim) dot += s_q[lane + 96] * LoadKv(kh + lane + 96);
       float sc = crucible::WaveSum(dot) * inv_sqrt_hd;
       const int dist = pos - pk;
       if (dist >= 0 && dist < rel_ext) sc += bt[dist];
@@ -1337,10 +1376,10 @@ __global__ void __launch_bounds__(256) InklingAttnGatedVerifySlotsKernel(
       const float beta = expf(sc - m_new);
       l_w = l_w * alpha + beta;
       m_w = m_new;
-      if (lane < head_dim) acc0 = acc0 * alpha + beta * vh[lane];
-      if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * vh[lane + 32];
-      if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * vh[lane + 64];
-      if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * vh[lane + 96];
+      if (lane < head_dim) acc0 = acc0 * alpha + beta * LoadKv(vh + lane);
+      if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * LoadKv(vh + lane + 32);
+      if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * LoadKv(vh + lane + 64);
+      if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * LoadKv(vh + lane + 96);
     }
     if (lane == 0) {
       s_m[wave] = m_w;

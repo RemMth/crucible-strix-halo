@@ -49,17 +49,23 @@ struct Mock {
     OpenRequest request;
     uint64_t generation, cursor = 0, generated = 0;
     int proposed = 0, accepted = 0, draft_steps = 0;
+    bool held = false;
   };
   std::map<uint64_t, Lease> active;
   int load_failure = 0, create_failure = 0, open_failure = 0;
   bool fail_after_open = false, prefill_error = false, poison_step = false, poison_reply = false;
   bool fatal_step = false, stale_token = false, bad_count = false;
   bool fail_settle = false, incomplete_context = false, ignore_stop = false, wrong_reason = false;
-  bool poisoned = false;
+  bool poisoned = false, paged = true;
   int loads = 0, opens = 0, closes = 0, settles = 0, prefills = 0, steps = 0;
   uint64_t generation = 0, stale_id = 0;
   int batches = 0, draft_depth = 3, extra_leaves = 0, pass_rows_override = 0, full_pass_rows = 0, multi_part = 0;
   bool omit_last = false, early_token = false, ablate_request = false, pause_prefiller_in_part = false;
+  bool append = true, omit_held = false, append_moves = false;
+  int append_failure = 0, appends = 0, lifts = 0;
+  bool fork = true, fork_eligible = true;
+  uint64_t fork_from = 0;  // the donor of the last fork; 0: an ordinary open
+  bool router_bias = false, route_dump = false;
 };
 // Each Rust integration test runs the plugin on a dedicated owner thread.
 thread_local Mock mock;
@@ -76,10 +82,39 @@ class Session final : public SessionBackend {
   Events Open(uint64_t id, const OpenRequest& request) override {
     CHECK(id && !mock.active.contains(id) && mock.active.size() < size_t(mock.config.slots));
     ++mock.opens;
+    mock.fork_from = 0;
     if (mock.open_failure) throw Failure(mock.open_failure, "cannot \"open\"\nthis request");
     mock.active.emplace(id, Mock::Lease{request, ++mock.generation});
     if (mock.fail_after_open) throw std::runtime_error("failure after slot assignment");
     return {Make(id, CRUCIBLE_EVENT_OPENED)};
+  }
+  bool SupportsFork() const override { return mock.fork; }
+  Events OpenFork(uint64_t id, const OpenRequest& request, uint64_t donor) override {
+    auto events = Open(id, request);
+    mock.fork_from = donor;
+    if (!mock.fork_eligible) return events;
+    events[0].cached_tokens = mock.active.at(id).cursor = request.ids.size();
+    return events;
+  }
+  bool SupportsAppend() const override { return mock.append; }
+  void ReleaseHold(uint64_t id) override {
+    auto& slot = mock.active.at(id);
+    CHECK(slot.held);
+    ++mock.lifts;
+    slot.held = false;
+    slot.request.pause_at = 0;
+  }
+  Events AppendTokens(uint64_t id, const OpenRequest& request) override {
+    auto& slot = mock.active.at(id);
+    CHECK(slot.held);
+    ++mock.appends;
+    if (mock.append_failure) throw Failure(mock.append_failure, "kv_pool_busy: unified KV pool active pages full");
+    const auto live = slot.request.ids.size() + slot.generated - 1;
+    slot = {request, slot.generation, live};
+    auto e = Make(id, CRUCIBLE_EVENT_OPENED);
+    e.cached_tokens = live;
+    if (mock.append_moves) ++e.slot_generation;
+    return {e};
   }
   Events PrefillBatch(const std::vector<uint64_t>& ids) override {
     ++mock.batches;
@@ -105,7 +140,9 @@ class Session final : public SessionBackend {
           mock.active.erase(id);
         }
         part(pev);
-        std::erase_if(live, [](uint64_t did) { return !mock.active.contains(did); });
+        std::erase_if(live, [](uint64_t did) {
+          return !mock.active.contains(did) || mock.active.at(did).held;
+        });
         if (!mock.active.contains(id)) return {};
       }
     }
@@ -135,6 +172,7 @@ class Session final : public SessionBackend {
     CHECK(!Poisoned() && mock.active.erase(id) == 1);
     ++mock.closes;
   }
+  std::string KvPoolStatusJson() override { return mock.paged ? R"({"supported":true})" : ""; }
   void Settle() override {
     CHECK(!Poisoned());
     ++mock.settles;
@@ -169,15 +207,17 @@ class Session final : public SessionBackend {
   Events Generate(uint64_t id, std::initializer_list<int> ids, bool verify = false) {
     auto& slot = mock.active.at(id);
     const auto& req = slot.request;
+    CHECK(!slot.held);
+    const int limit = req.pause_at ? req.pause_at : req.max_tokens;
     if (verify) {
-      const int depth = std::min({mock.draft_depth, req.spec, req.max_tokens - int(slot.generated) - 1});
+      const int depth = std::min({mock.draft_depth, req.spec, limit - int(slot.generated) - 1});
       slot.proposed += depth + mock.extra_leaves;
       if (depth) ++slot.draft_steps;
     }
     Events out;
     bool stopped = false;
     for (const int token : ids) {
-      if (slot.generated == uint64_t(req.max_tokens)) break;
+      if (slot.generated == uint64_t(limit)) break;
       if (verify && !out.empty()) ++slot.accepted;
       auto e = Make(id, CRUCIBLE_EVENT_TOKEN);
       e.token = token;
@@ -210,6 +250,9 @@ class Session final : public SessionBackend {
       }
       out.push_back(e);
       mock.active.erase(id);  // The engine releases the request, not the bridge.
+    } else if (slot.generated == uint64_t(req.pause_at) && !mock.omit_held) {
+      slot.held = true;
+      out.push_back(Make(id, kEventHeld));
     }
     return out;
   }
@@ -218,7 +261,9 @@ class Session final : public SessionBackend {
 class Engine final : public EngineBackend {
  public:
   EngineInfo Info() const override {
-    return {262144, mock.load.context, 16, 2, 72, 3072, false, mock.ablate_request, mock.load.vision};
+    const bool df = !mock.load.dflash_dir.empty();
+    return {262144, mock.load.context, 16, 2, 72, 3072, false, mock.ablate_request, mock.load.vision,
+            mock.router_bias, mock.route_dump, df, df ? 15 : 0};
   }
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     mock.config = config;
@@ -233,9 +278,13 @@ struct Test {
   std::string first;
   std::vector<Object> lines;
   std::unique_ptr<ServeBackend> serve;
-  explicit Test(std::vector<std::string> args = {"--ctx", "64", "--streams", "1"}, bool ablate_req = false) {
+  explicit Test(std::vector<std::string> args = {"--ctx", "64", "--streams", "1"}, bool ablate_req = false,
+                bool paged = true, bool router_bias = false, bool route_dump = false) {
     mock = {};
     mock.ablate_request = ablate_req;
+    mock.paged = paged;
+    mock.router_bias = router_bias;
+    mock.route_dump = route_dump;
     serve = StartServeBackend({"model", std::move(args)}, [&](auto line) {
       if (lines.empty()) first = line;
       lines.push_back(Fields(line));
@@ -267,7 +316,7 @@ struct Test {
 void Startup() {
   Test t({"--streams", "1", "--prefill", "16", "--ctx", "65536", "--mtp-window", "4096", "--vision", "0",
           "--conversation-cache-mib", "0", "--host-reserve-mib", "11264", "--fit", "off",
-          "--kv-min-segments", "4", "--kv-idle-shrink-seconds", "0"});
+          "--kv-min-segments", "4", "--kv-idle-shrink-seconds", "0.5", "--kv-cold-max-idle-seconds", "600"});
   const auto& ready = t.lines[0];
   CHECK(ready.at("protocol") == "\"batch-v1\"" && ready.at("family") == "\"nemochonk\"");
   CHECK(ready.at("context") == "65536" && ready.at("streams") == "1" && ready.at("slot_contexts") == "[65536]");
@@ -277,6 +326,7 @@ void Startup() {
   CHECK(ready.at("think_moe_top_k_max") == "32");
   CHECK(ready.at("think_moe_start") == "1" && ready.at("pause_id") == "1");
   CHECK(!ready.contains("ablate_request"));
+  CHECK(!ready.contains("router_bias") && !ready.contains("route_dump"));
   CHECK(ready.at("output_sampling") == "1" && ready.at("tool_sampling") == "1");
   CHECK(ready.at("tool_sampling_multi") == "1" && ready.at("tool_match_len") == "1");
   CHECK(Fields(ready.at("model")) == Fields(R"({"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072})"));
@@ -284,7 +334,8 @@ void Startup() {
   CHECK(mock.load.mtp_window == 4096 && mock.config.slots == 1 && mock.config.slot_contexts == std::vector<int>{65536});
   CHECK(mock.config.cache_mib == 0 && !mock.config.fit && mock.config.host_reserve_mib == 11264);
   CHECK(mock.load.host_reserve_mib == 11264);
-  CHECK(mock.config.kv_min_segments == 4 && mock.config.kv_idle_shrink_seconds == 0.0);
+  CHECK(mock.config.kv_min_segments == 4 && mock.config.kv_idle_shrink_seconds == 0.5);
+  CHECK(mock.config.kv_cold_max_idle_seconds == 600.0);
   t.Send(R"({"op":"ping"})", "ping");
   CHECK(t.lines.size() == 1);
   t.Send(R"({"op":"shutdown"})", "shutdown");
@@ -328,7 +379,9 @@ void StartupErrors() {
   };
   mock = {};
   for (const auto& args : std::vector<std::vector<std::string>>{
-           {"--kv-idle-shrink-seconds", "-1"}, {"--kv-min-segments", "257"},
+           {"--kv-idle-shrink-seconds", "-1"}, {"--kv-cold-max-idle-seconds", "-1"},
+           {"--streams", "1", "--kv-idle-shrink-seconds", "0", "--kv-cold-max-idle-seconds", "600"},
+           {"--kv-min-segments", "257"},
            {"--streams", "0"}, {"--streams", "17"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
            {"--streams", "1", "--ctx", "0"}, {"--streams", "1", "--ctx", "1048577"},
            {"--streams", "1", "--prefill", "32"}, {"--streams", "1", "--mtp-window", "262145"},
@@ -337,7 +390,11 @@ void StartupErrors() {
            {"--streams", "1", "--state-disk-gib", "0"}, {"--streams", "1", "--state-disk-write-gib-per-day", "-1"},
            {"--streams", "1", "--state-disk-max-temp-c", "-1"},
            {"--streams", "1", "--state-disk-write-gib-per-day", "unlimited!"},
-           {"--streams", "1", "--fit", "yes"}, {"--streams", "1", "--streams", "1"}, {"--streams", "1", "--bad"}}) {
+           {"--streams", "1", "--fit", "yes"}, {"--streams", "1", "--streams", "1"}, {"--streams", "1", "--bad"},
+           {"--streams", "1", "--dflash-tree"}, {"--streams", "1", "--dflash", ""},
+           {"--streams", "1", "--dflash", "/tmp/df", "--draft-overlay", "/tmp/ov"},
+           {"--streams", "1", "--dflash", "/tmp/df", "--no-mtp"},
+           {"--streams", "1", "--dflash", "/tmp/df", "--mtp-window", "0"}}) {
     fail(args, CRUCIBLE_E_INVALID_ARGUMENT, 2);
   }
   CHECK(mock.loads == 0);
@@ -658,6 +715,8 @@ void Rejections() {
        R"("ids":[1],"think_moe_top_k":14,"think_moe_start":1.5)", R"("ids":[1],"think_moe_top_k":14,"think_moe_start":2)",
        R"("ids":[1,2],"think_moe_top_k":14,"think_moe_start":2,"think_moe_end":1)",
        R"("ids":[1,2],"think_moe_top_k":14,"think_moe_start":1,"think_moe_end":0)",
+       R"("ids":[1],"max_tokens":3,"pause_at":0)", R"("ids":[1],"max_tokens":3,"pause_at":3)",
+       R"("ids":[1],"max_tokens":3,"pause_at":-1)", R"("ids":[1],"max_tokens":3,"pause_at":true)",
        R"("ids":[1],"think_moe_top_k":0)", R"("ids":[1],"think_moe_top_k":33)",
        R"("ids":[1],"think_moe_alpha_norm":false)", R"("ids":[1],"think_moe_alpha_norm":1)",
        R"("ids":[1],"think_moe_top_k":8,"think_moe_end":2)", R"("ids":[1],"think_moe_top_k":8,"in_thinking":1)",
@@ -696,6 +755,177 @@ void Rejections() {
   CHECK(st::Scanner(t.lines[0].at("error"), "error", true).Str() == "a \"quoted\" error\nline");
   t.Open();
   CHECK(t.serve->Finish() == 0 && mock.closes == 1);
+}
+
+void HeldAppend() {
+  const std::string open = R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":9,"spec":3,"stop_ids":[99],)";
+  const auto hold = [&](Test& t) {
+    t.Send(open + R"("pause_at":3}})", "open");
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    t.Send(R"({"op":"verify_step","request_ids":[1]})", "verify_step");
+    CHECK(t.lines.size() == 4 && t.lines[2] == Fields(R"({"event":"held","request_id":1,"slot_generation":1})"));
+    CHECK(t.lines.back().at("pass_rows") == "2");  // One draft fits before the pause.
+  };
+  const std::string full = R"({"op":"append","request_id":1,"request":{"ids":[7,8,1,3,4,50],"max_tokens":4,"spec":3,"stop_ids":[99]}})";
+  {
+    Test t;
+    CHECK(t.lines[0].at("append") == "true");
+    hold(t);
+    // A held request runs no pass. Close and append are its only commands.
+    t.Bad(R"({"op":"append","request_id":2})", "append", true);
+    for (const std::string bad : {R"({"op":"append"})", R"({"op":"append","request_id":0})", R"({"op":"append","request_id":1,"every":1})",
+         R"({"op":"append","request_id":1,"request_ids":[1]})", R"({"op":"append","request_id":1,"request":{"ids":[]}})",
+         R"({"op":"append","request_id":1,"request":{"ids":[7,8,1,3,4,50],"max_tokens":60}})",
+         R"({"op":"append","request_id":1,"request":{"ids":[7,8,1,3,4,50],"ids":[1]}})"}) t.Bad(bad, "append", true);
+    CHECK(mock.appends == 0 && mock.lifts == 0 && mock.active.at(1).held);
+    t.Send(full, "append");
+    CHECK(t.lines.size() == 2 && mock.appends == 1);
+    CHECK(t.lines[0] == Fields(R"({"event":"opened","request_id":1,"slot_generation":1,"slot_context":64,"cached_tokens":4})"));
+    t.Bad(full, "append", true);  // The request is not held now.
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    CHECK(t.lines[0].at("event") == "\"token\"" && t.lines.back().at("cursor") == "6");
+    t.Send(R"({"op":"spec_step","request_id":1})", "spec_step");
+    CHECK(t.lines[3].at("event") == "\"done\"" && t.lines[3].at("completion_tokens") == "4");
+    CHECK(t.lines[3].at("prompt_tokens") == "6");
+    CHECK(mock.active.empty() && t.serve->Finish() == 0);
+  }
+  {
+    // Without a request the same turn decodes on. A close ends a held turn.
+    Test t;
+    hold(t);
+    t.Send(R"({"op":"append","request_id":1})", "append");
+    CHECK(t.lines.size() == 1 && mock.lifts == 1);
+    t.Send(R"({"op":"verify_step","request_ids":[1]})", "verify_step");
+    CHECK(t.lines.back().at("pass_rows") == "4");
+    t.Send(R"({"op":"close","request_id":1})", "close");
+    t.Send(open + R"("pause_at":1}})", "open");
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    CHECK(t.lines.size() == 3 && t.lines[1].at("event") == "\"held\"" && t.lines[2].at("cursor") == "2");
+    t.Send(R"({"op":"close","request_id":1})", "close");
+    CHECK(mock.active.empty() && mock.closes == 2);
+  }
+  {
+    // A refused append leaves the held slot, and a later append can succeed.
+    Test t;
+    hold(t);
+    mock.append_failure = CRUCIBLE_E_REFUSED;
+    t.Bad(full, "append", true);
+    CHECK(mock.active.at(1).held);
+    mock.append_failure = 0;
+    t.Send(full, "append");
+    CHECK(t.lines[0].at("event") == "\"opened\"");
+  }
+  {
+    Test t;
+    hold(t);
+    t.Bad(R"({"op":"step","request_ids":[1]})", "step", false);
+  }
+  {
+    Test t;
+    hold(t);
+    mock.append_moves = true;
+    t.Send(full, "append", 1);
+    CHECK(t.lines[0].at("event") == "\"error\"");
+  }
+  {
+    Test t;
+    t.Send(open + R"("pause_at":1}})", "open");
+    mock.omit_held = true;
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill", 1);
+  }
+  {
+    // A decoder that reaches its pause in the first pass of a chunk takes no part in the next pass.
+    Test t({"--ctx", "64", "--streams", "2"});
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":9,"stop_ids":[99],"pause_at":2}})", "open");
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    t.Send(R"({"op":"open","request_id":2,"request":{"ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18],"max_tokens":4}})", "open");
+    mock.multi_part = 3;
+    t.Send(R"({"op":"prefill","request_id":2,"request_ids":[1],"every":8})", "prefill");
+    const auto count = [&](const char* event) {
+      return std::ranges::count_if(t.lines, [&](const Object& l) { return l.at("event") == event; });
+    };
+    CHECK(count("\"batch_part\"") == 1 && count("\"held\"") == 1 && t.lines.back().at("cursor") == "16");
+  }
+  {
+    mock = {};
+    std::vector<Object> lines;
+    mock.append = false;
+    auto serve = StartServeBackend({"model", {"--ctx", "64", "--streams", "1"}}, [&](auto line) { lines.push_back(Fields(line)); });
+    CHECK(!lines[0].contains("append"));
+  }
+}
+
+void Fork() {
+  const std::string request = R"("request":{"ids":[7,8],"max_tokens":3,"stop_ids":[99]}})";
+  {
+    Test t({"--ctx", "64", "--streams", "3"});
+    CHECK(t.lines[0].at("fork") == "true");
+    CHECK(t.first.find(R"("append":true,"fork":true,"cache_tail":false)") != t.first.npos);
+    // The hint changes nothing for this engine.
+    t.Send(R"({"op":"open","request_id":1,"fork_children":2,)" + request, "open");
+    CHECK(t.lines[0] == Fields(R"({"event":"opened","request_id":1,"slot_generation":1,"slot_context":64,"cached_tokens":0})"));
+    CHECK(mock.opens == 1 && mock.fork_from == 0);
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    t.Send(R"({"op":"open","request_id":2,"fork_from":1,)" + request, "open");
+    CHECK(t.lines.size() == 2 && mock.fork_from == 1);
+    CHECK(t.lines[0] == Fields(R"({"event":"opened","request_id":2,"slot_generation":2,"slot_context":64,"cached_tokens":2})"));
+    // No row is left. The prefill gives the first token.
+    t.Send(R"({"op":"prefill","request_id":2})", "prefill");
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"token\"" && t.lines[0].at("request_id") == "2");
+    CHECK(t.lines.back().at("cursor") == "2");
+    // A child that cannot fork is an ordinary open. The fields can follow the request.
+    mock.fork_eligible = false;
+    t.Send(R"({"request":{"ids":[7,8],"max_tokens":3,"stop_ids":[99]},"fork_from":1,"request_id":3,"op":"open"})", "open");
+    CHECK(mock.fork_from == 1 && t.lines[0].at("cached_tokens") == "0");
+    t.Send(R"({"op":"prefill","request_id":3,"request_ids":[1,2],"every":8})", "prefill");
+    t.Send(R"({"op":"step","request_ids":[1,2,3]})", "step");
+    CHECK(t.serve->Finish() == 0);
+  }
+  {
+    // A refused fork is a refused open.
+    Test t({"--ctx", "64", "--streams", "2"});
+    mock.open_failure = CRUCIBLE_E_REFUSED;
+    t.Bad(R"({"op":"open","request_id":2,"fork_from":1,)" + request, "open", true);
+    mock.open_failure = 0;
+    t.Send(R"({"op":"open","request_id":2,"fork_from":1,)" + request, "open");
+    t.Bad(R"({"op":"open","request_id":2,"fork_from":1,)" + request, "open", true);
+  }
+  {
+    Test t({"--ctx", "64", "--streams", "2"});
+    for (const std::string bad : {R"("fork_from":0)", R"("fork_from":2)", R"("fork_from":-1)", R"("fork_from":1.5)",
+         R"("fork_from":"1")", R"("fork_from":true)", R"("fork_from":null)", R"("fork_from":[1])",
+         R"("fork_from":18446744073709551616)", R"("fork_from":1,"fork_from":1)", R"("fork_children":0)",
+         R"("fork_children":16)", R"("fork_children":-1)", R"("fork_children":2.5)", R"("fork_children":"2")",
+         R"("fork_children":true)", R"("fork_children":null)", R"("fork_children":4294967297)",
+         R"("fork_from":1,"fork_children":1)", R"("fork":1)", R"("fork_from":1,"every":1)"})
+      t.Bad(R"({"op":"open","request_id":2,)" + bad + "," + request, "open", true);
+    CHECK(mock.opens == 0);
+    for (int n : {1, 15}) {
+      t.Send(R"({"op":"open","request_id":2,"fork_children":)" + std::to_string(n) + "," + request, "open");
+      t.Send(R"({"op":"close","request_id":2})", "close");
+    }
+    // Only an open takes the fields.
+    t.Bad(R"({"op":"append","request_id":2,"fork_from":1})", "append", true);
+    t.Bad(R"({"op":"ping","fork_from":1})", "ping", false);
+    t.Bad(R"({"op":"prefill","request_id":2,"fork_children":1})", "prefill", false);
+    t.Bad(R"({"op":"open","request_id":2,"fork_from":1})", "open", true);
+  }
+  {
+    // An engine without the feature reports the same bytes as before.
+    std::string first;
+    mock = {};
+    const auto ready = [&](bool fork) {
+      mock.fork = fork;
+      std::string line;
+      auto serve = StartServeBackend({"model", {"--ctx", "64", "--streams", "2"}}, [&](auto text) { line = text; });
+      return line;
+    };
+    std::string with = ready(true);
+    const auto without = ready(false);
+    const std::string field = R"("fork":true,)";
+    with.erase(with.find(field), field.size());
+    CHECK(with == without && without.find("fork") == without.npos);
+  }
 }
 
 void FatalErrors() {
@@ -776,6 +1006,8 @@ int main() {
   DeepTree();
   RoutedThinking();
   Rejections();
+  HeldAppend();
+  Fork();
   FatalErrors();
   // Verify structured output and top_logprobs protocol fields, emission, and JSON serialization.
   {
@@ -811,14 +1043,23 @@ int main() {
   {
     Test t({"--ctx", "64", "--streams", "2"}, /*ablate_req=*/true);
     CHECK(t.lines[0].at("ablate_request") == "1");
-    CHECK(t.lines[0].at("kv_pool") == "true");
+    CHECK(t.lines[0].at("kv_pool") == "true" && t.lines[0].at("kv_pool_release") == "true");
     t.Send(R"({"op":"kv_pool_status"})", "kv_pool_status");
     CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"kv_pool\"");
+    t.Send(R"({"op":"kv_pool_release","target_segments":2})", "kv_pool_release");
+    CHECK(t.lines.size() == 2 && t.lines[0].at("event") == "\"kv_pool_release\"");
     t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8],"max_tokens":1,"ablate":0}})", "open");
     CHECK(t.lines[0].at("event") == "\"opened\"" && !mock.active.at(1).request.ablate);
     t.Send(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"ablate":1}})", "open");
     CHECK(t.lines[0].at("event") == "\"opened\"" && mock.active.at(2).request.ablate);
     t.Bad(R"({"op":"open","request_id":3,"request":{"ids":[7,8],"max_tokens":1,"ablate":2}})", "open", true);
+  }
+  // #297: a session without the page pool does not offer the release.
+  {
+    Test t({"--ctx", "64", "--streams", "2"}, /*ablate_req=*/false, /*paged=*/false);
+    CHECK(!t.lines[0].contains("kv_pool_release"));
+    t.Send(R"({"op":"kv_pool_release","target_segments":2})", "kv_pool_release");
+    CHECK(Fields(t.lines[0].at("data")).at("supported") == "false");
   }
   // C1 regression: interleaved prefill where VerifyStep(decoders) LIFO-pauses the prefilling slot inside part().
   {
@@ -890,6 +1131,89 @@ int main() {
     send(R"({"op":"prefill","request_id":2,"request_ids":[1],"every":8})");
     CHECK(lines.back().at("cursor") == "2560");
     CHECK(serve->Finish() == 0);
+  }
+  // H1/H2: router_bias and route_dump ready advertisement + think_moe_start/end replay without think_moe_top_k
+  // and fail-closed missing think_end_id when router_bias is active.
+  {
+    Test t({"--ctx", "64", "--streams", "2"}, /*ablate_req=*/false, /*paged=*/true,
+           /*router_bias=*/true, /*route_dump=*/true);
+    CHECK(t.lines[0].at("router_bias") == "1" && t.lines[0].at("route_dump") == "1");
+    // Open thinking resume with think_moe_start and no think_moe_top_k is accepted.
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[1,3,4,34,100],"max_tokens":4,"in_thinking":1,"think_end_id":35,"think_moe_start":3,"pause_id":7}})", "open");
+    CHECK(t.lines[0].at("event") == "\"opened\"");
+    CHECK(mock.active.at(1).request.phases.in_thinking && mock.active.at(1).request.phases.think_moe_start == 3);
+    CHECK(mock.active.at(1).request.pause_id == 7);
+    // Closed thinking resume with think_moe_start/think_moe_end and no think_moe_top_k is accepted.
+    t.Send(R"({"op":"open","request_id":2,"request":{"ids":[1,3,4,34,100,35,200],"max_tokens":4,"in_thinking":0,"think_end_id":35,"think_moe_start":3,"think_moe_end":5,"pause_id":8}})", "open");
+    CHECK(t.lines[0].at("event") == "\"opened\"");
+    CHECK(!mock.active.at(2).request.phases.in_thinking && mock.active.at(2).request.phases.think_moe_end == 5);
+    // H2: in_thinking=1 without think_end_id fails closed under active router_bias.
+    t.Bad(R"({"op":"open","request_id":3,"request":{"ids":[1,3,4],"max_tokens":4,"in_thinking":1}})", "open", true);
+    // think_moe_end with in_thinking=1 stays refused.
+    t.Bad(R"({"op":"open","request_id":4,"request":{"ids":[1,3,4,34],"max_tokens":4,"in_thinking":1,"think_end_id":35,"think_moe_start":3,"think_moe_end":3}})", "open", true);
+  }
+  {
+    // Without router_bias, think_moe_start without think_moe_top_k stays refused.
+    Test t({"--ctx", "64", "--streams", "1"}, /*ablate_req=*/false, /*paged=*/true,
+           /*router_bias=*/false, /*route_dump=*/true);
+    CHECK(!t.lines[0].contains("router_bias") && t.lines[0].at("route_dump") == "1");
+    t.Bad(R"({"op":"open","request_id":1,"request":{"ids":[1,3,4,34],"max_tokens":4,"in_thinking":1,"think_end_id":35,"think_moe_start":3}})", "open", true);
+  }
+  // H5: DFlash2 serve flags, ready advertisement, and wide spec=15 verification keep emitting pass_rows.
+  {
+    Test t({"--ctx", "64", "--streams", "1", "--dflash", "/tmp/df2", "--dflash-tree"});
+    CHECK(mock.load.dflash_dir == "/tmp/df2" && mock.load.dflash_tree);
+    CHECK(t.lines[0].at("has_dflash") == "true" && t.lines[0].at("max_spec") == "15");
+    t.Bad(R"({"op":"open","request_id":1,"request":{"ids":[7],"max_tokens":20,"spec":16}})", "open", true);
+    mock.draft_depth = 15;
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7],"max_tokens":20,"spec":15,"stop_ids":[99]}})", "open");
+    t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+    t.Send(R"({"op":"verify_step","request_ids":[1]})", "verify_step");
+    CHECK(t.lines.back().at("pass_rows") == "16");
+    t.Send(R"({"op":"close","request_id":1})", "close");
+    CHECK(t.serve->Finish() == 0);
+  }
+  // Issue #347 + #349 Ask #3: cache_breakpoints ready advertisement, request validation, and --prefill-checkpoint-interval.
+  {
+    Test t({"--ctx", "64", "--streams", "2", "--prefill-checkpoint-interval", "4096"}, /*ablate_req=*/false, /*paged=*/true);
+    CHECK(t.lines[0].at("cache_breakpoints") == "true");
+    CHECK(mock.config.prefill_checkpoint_interval == 4096);
+    t.Send(R"({"op":"open","request_id":1,"request":{"ids":[7,8,9],"max_tokens":1,"cache_breakpoints":[0,2,3]}})", "open");
+    CHECK(t.lines[0].at("event") == "\"opened\"");
+    CHECK((mock.active.at(1).request.cache_breakpoints == std::vector<int>{0, 2, 3}));
+    t.Bad(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"cache_breakpoints":[3]}})", "open", true);
+    t.Bad(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"cache_breakpoints":[-1]}})", "open", true);
+    t.Bad(R"({"op":"open","request_id":2,"request":{"ids":[7,8],"max_tokens":1,"cache_breakpoints":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}})", "open", true);
+  }
+  {
+    Test t({"--ctx", "64", "--streams", "1"}, /*ablate_req=*/false, /*paged=*/false);
+    CHECK(!t.lines[0].contains("cache_breakpoints"));
+  }
+  for (const char* bad : {"-64", "65", "1048577"}) {
+    mock = {};
+    bool threw = false;
+    try {
+      (void)StartServeBackend({"model", {"--ctx", "64", "--streams", "1", "--prefill-checkpoint-interval", bad}}, [](auto) {});
+    } catch (const ServeEnded& e) {
+      threw = (e.ExitStatus() == 2);
+    }
+    CHECK(threw);
+  }
+  {
+    setenv("CRUCIBLE_EXACT", "1", 1);
+    {
+      Test ok_zero({"--ctx", "64", "--streams", "1", "--prefill-checkpoint-interval", "0"});
+      CHECK(mock.config.prefill_checkpoint_interval == 0);
+    }
+    mock = {};
+    bool threw = false;
+    try {
+      (void)StartServeBackend({"model", {"--ctx", "64", "--streams", "1", "--prefill-checkpoint-interval", "64"}}, [](auto) {});
+    } catch (const ServeEnded& e) {
+      threw = (e.ExitStatus() == 2);
+    }
+    unsetenv("CRUCIBLE_EXACT");
+    CHECK(threw);
   }
   std::puts("NemoChonk batch-v1 serve tests passed");
 }

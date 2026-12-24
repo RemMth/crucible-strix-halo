@@ -69,6 +69,7 @@ struct RunResult {
 };
 
 static RunResult RunRequest(DeepseekV41Session& sess, uint64_t req_id, const OpenRequest& req, bool use_verify) {
+  sess.SetDraftConfidenceForTest(0.0f);  // The synthetic confidence head is untrained: verify every draft.
   RunResult out;
   auto open_evs = sess.Open(req_id, req);
   for (const auto& ev : open_evs) {
@@ -292,6 +293,37 @@ static void TestSnapshotCompactRoundTrip(const std::string& ckpt_dir) {
   }
   CHECK(small_bytes > 0 && large_bytes > small_bytes);
   std::printf("  [OK] TestSnapshotCompactRoundTrip (pos=3: %zu B, pos=21: %zu B)\n", small_bytes, large_bytes);
+}
+
+// DSV41-03: a session with Engram layers refuses requests until the server installs the token map, and works after it.
+static void TestOpenNeedsEngramTokenMap(const std::string& ckpt_dir) {
+  LoadConfig lc;
+  lc.checkpoint = ckpt_dir;
+  lc.context = 256;
+  lc.prefill_rows = 8;
+  DeepseekV41HostEngine eng(lc);
+  SessionConfig sc;
+  sc.slots = 1;
+  EngramIdentityMapForTest() = false;
+  auto sess = eng.CreateSession(sc);
+  EngramIdentityMapForTest() = true;
+  auto& dsv = dynamic_cast<DeepseekV41Session&>(*sess);
+  OpenRequest req;
+  req.ids = {5, 9, 13};
+  req.max_tokens = 2;
+  bool refused = false;
+  try {
+    (void)dsv.Open(1, req);
+  } catch (const Failure& e) {
+    refused = std::string(e.what()).find("no Engram token map") != std::string::npos;
+  }
+  CHECK(refused);
+  CHECK(!sess->Poisoned());
+  const DeepseekV41Config cfg = LoadDeepseekV41Config(ckpt_dir);
+  std::vector<int> map(static_cast<size_t>(cfg.geom.vocab_size));
+  for (size_t i = 0; i < map.size(); ++i) map[i] = int(i) % cfg.geom.engram_compressed_vocab_size;
+  dsv.SetEngramTokenMap(map);
+  CHECK(RunRequest(dsv, 2, req, false).tokens.size() == 2);
 }
 
 static void TestHostSessionScenarios(const std::string& ckpt_dir) {
@@ -792,6 +824,7 @@ static void TestThinkMoePrefixCacheIsolation(const std::string& ckpt_dir) {
   SessionConfig sc;
   sc.slots = 1;
   sc.cache_mib = 32;
+  sc.host_reserve_mib = 1024;  // the 8 GiB default refuses captures on a host with less free memory
   auto sess = eng.CreateSession(sc);
   auto& dsv = dynamic_cast<DeepseekV41Session&>(*sess);
 
@@ -840,6 +873,7 @@ static void TestThinkMoePrefixCacheIsolation(const std::string& ckpt_dir) {
 }
 
 int main() {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_pcache_" + std::to_string(::getpid()));
   fs::remove_all(base);
 
@@ -852,6 +886,7 @@ int main() {
   test_util::BuildSyntheticCheckpoint(base, opt);
 
   TestSnapshotCompactRoundTrip(base.string());
+  TestOpenNeedsEngramTokenMap(base.string());
   TestHostSessionScenarios(base.string());
   TestServeProtocolTelemetry(base.string());
   TestThinkMoePrefixCacheIsolation(base.string());

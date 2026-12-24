@@ -60,6 +60,9 @@ fn only_historical_bundles_may_omit_the_nano_plugin() {
         assert!(manifest(&names, tag).is_err());
     }
     names.push("libcrucible_nemochonk.so".into());
+    assert!(manifest(&names, "v0.46.0").is_ok());
+    assert!(manifest(&names, "v0.45.2").is_err());
+    names.push("libcrucible_muse_glimmer.so".into());
     assert!(manifest(&names, "v0.45.2").is_ok());
 }
 
@@ -92,9 +95,9 @@ fn admission_counts_the_draft_cache_even_when_speculation_is_off() {
         assert!(parse_exact_env(Some(OsStr::new(bad))).is_err(), "expected error for CRUCIBLE_EXACT={bad:?}");
     }
     assert_eq!(resident_bytes_for(1 << 20, true, false).unwrap(), 68_040_439_040);
-    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 60_785_914_560);
+    assert_eq!(resident_bytes_for(1 << 20, false, false).unwrap(), 60_808_622_784);
     assert_eq!(resident_bytes_for(1 << 20, true, true).unwrap(), 71_933_318_400);
-    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 64_678_793_920);
+    assert_eq!(resident_bytes_for(1 << 20, false, true).unwrap(), 64_701_502_144);
     assert_eq!(resident_bytes_for(2, false, false).unwrap() - resident_bytes_for(1, false, false).unwrap(), 6_440);
     assert_eq!(resident_bytes(2).unwrap() - resident_bytes(1).unwrap(), 6_440);
     for bad in [0, -1, (1 << 20) + 1, i64::MAX] {
@@ -303,6 +306,88 @@ fn nano_thinking_route_replays_only_the_committed_prefix() {
 }
 
 #[test]
+fn nano_router_bias_and_route_dump_enable_phase_tracking_and_continuations_on_stock_chat() {
+    use crucible_chat::Value;
+    use crucible_server::handler::continuation_request;
+    use crucible_server::sched::backend::{build_job, validate_ready_base, EngineConfig, Shared, SubmitOptions};
+    use crucible_server::sched::clock::SystemClock;
+    use crucible_server::sched::lines::CaptureSink;
+    use std::sync::Arc;
+
+    let make_engine = |extra_ready: &str| {
+        let mut config = EngineConfig {
+            context: 128,
+            stop_ids: vec![2],
+            markers: [35, 9, 2],
+            ..Default::default()
+        };
+        let ready = pyjson::loads(&format!(
+            r#"{{"event":"ready","context":128,"output_sampling":1,"tool_sampling":1,"think_moe_start":1,"pause_id":1,"think_moe_top_k_max":32,{extra_ready}"model":{{"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072}}}}"#
+        ))
+        .unwrap();
+        validate_ready_base(&mut config, &ready).unwrap();
+        Shared::new(config, Arc::new(SystemClock), Arc::new(CaptureSink::default()))
+    };
+
+    let stock_req = chat(r#", "max_tokens":8"#).unwrap();
+    assert!(
+        stock_req.output_sampling.is_none()
+            && stock_req.tool_sampling.is_none()
+            && stock_req.think_moe_top_k.is_none()
+    );
+    let opts = SubmitOptions::new();
+    let ids = [1, 3, 4];
+
+    // Baseline without router_bias or route_dump: stock chat stays unphased.
+    let plain_engine = make_engine("");
+    let plain_job = build_job(&plain_engine, &ids, &stock_req, &opts).unwrap();
+    assert!(!plain_job.payload.contains_key("in_thinking"));
+    assert!(!plain_job.payload.contains_key("think_end_id"));
+
+    // With route_dump advertised: stock chat sends in_thinking=1 + think_end_id=35, no think_moe_start.
+    let dump_engine = make_engine(r#""route_dump":1,"#);
+    let dump_job = build_job(&dump_engine, &ids, &stock_req, &opts).unwrap();
+    assert!(matches!(dump_job.payload.get("in_thinking"), Some(Value::Int(1))));
+    assert!(matches!(dump_job.payload.get("think_end_id"), Some(Value::Int(35))));
+    assert!(!dump_job.payload.contains_key("think_moe_start"));
+
+    // With router_bias advertised: stock chat sends in_thinking=1 + think_end_id=35.
+    let bias_engine = make_engine(r#""router_bias":1,"#);
+    let bias_job = build_job(&bias_engine, &ids, &stock_req, &opts).unwrap();
+    assert!(matches!(bias_job.payload.get("in_thinking"), Some(Value::Int(1))));
+    assert!(matches!(bias_job.payload.get("think_end_id"), Some(Value::Int(35))));
+    assert!(!bias_job.payload.contains_key("think_moe_start"));
+
+    // Think-cap continuation on stock chat (options.after = Some(bias_job)) emits think_moe_start and think_moe_end.
+    let stock_cont_req = continuation_request(&stock_req, 4, &ids, Some(false));
+    let mut cont_opts = SubmitOptions::new();
+    cont_opts.after = Some(bias_job.clone());
+    let stock_cont = build_job(&bias_engine, &[1, 3, 4, 34, 100, 35, 200], &stock_cont_req, &cont_opts).unwrap();
+    assert!(matches!(stock_cont.payload.get("in_thinking"), Some(Value::Int(0))));
+    assert!(matches!(stock_cont.payload.get("think_moe_start"), Some(Value::Int(3))));
+    assert!(matches!(stock_cont.payload.get("think_moe_end"), Some(Value::Int(5))));
+
+    // output_sampling continuation without think_moe_top_k under router_bias also emits think_moe_start and think_moe_end.
+    let output_only = chat(r#", "max_tokens":8, "output_sampling":{"temperature":0.6}"#).unwrap();
+    let open_cont = continuation_request(&output_only, 4, &ids, Some(true));
+    let open_job = build_job(&bias_engine, &[1, 3, 4, 34, 100], &open_cont, &opts).unwrap();
+    assert!(matches!(open_job.payload.get("in_thinking"), Some(Value::Int(1))));
+    assert!(matches!(open_job.payload.get("think_moe_start"), Some(Value::Int(3))));
+    assert!(!open_job.payload.contains_key("think_moe_end"));
+    let closed_cont = continuation_request(&output_only, 4, &ids, Some(false));
+    let closed_job = build_job(&bias_engine, &[1, 3, 4, 34, 100, 35, 200], &closed_cont, &opts).unwrap();
+    assert!(matches!(closed_job.payload.get("in_thinking"), Some(Value::Int(0))));
+    assert!(matches!(closed_job.payload.get("think_moe_start"), Some(Value::Int(3))));
+    assert!(matches!(closed_job.payload.get("think_moe_end"), Some(Value::Int(5))));
+
+    // Explicit null think_end_id fails closed when router_bias or route_dump requires thinking phase tracking.
+    let mut missing_end = SubmitOptions::new();
+    missing_end.think_end_id = Some(None);
+    assert!(build_job(&bias_engine, &ids, &stock_req, &missing_end).is_err());
+    assert!(build_job(&dump_engine, &ids, &stock_req, &missing_end).is_err());
+}
+
+#[test]
 fn http_validation_maps_openai_efforts_to_v15_levels() {
     let default_req = chat("").unwrap();
     assert_eq!(default_req.reasoning_effort, "high");
@@ -388,6 +473,13 @@ fn native_chat_ids_stop_and_utf8_stream_match_tekken() {
         t.cache_prefix_tokens(&request, &encoded).unwrap(),
         crucible_chat::Value::Int(n) if n == encoded.len() as i64
     ));
+    // The forced close is the budget sentence in ordinary IDs and one end marker, as in the native history.
+    assert!(t.has("think_close_ids"));
+    let close = t.think_close_ids().unwrap();
+    let sentence = crucible_chat::thinking::QWEN_BUDGET_SENTENCE;
+    assert_eq!(t.decode(&close).unwrap(), format!("\n\n{sentence}[/THINK]"));
+    assert_eq!(close.last(), Some(&35));
+    assert!(close[..close.len() - 1].iter().all(|id| *id >= 1000), "{close:?}");
     let ids = [34, 1240, 1159, 1144, 1172, 35, 21424, 2];
     let mut text = String::new();
     let stream = t.stream().unwrap();
@@ -749,9 +841,10 @@ fn nemochonk_tool_choice_none_constrains_tool_tokens_when_compatible() {
         assert_eq!(excluded, vec![9, 32]);
     }
 
-    // Compatible guards: stop strings, response_format, enable_thinking, non-structured engine, and non-NemoChonk.
+    // S2-F5: stop strings stay active alongside the NemoChonk tool-token exclusion mask.
     let with_stop = validate_with(r#", "tool_choice":"none", "stop":["DONE"]"#, Some("nemochonk"), true).unwrap();
-    assert!(with_stop.constraint.is_none());
+    let expected_mask = crucible_server::structured::nemochonk::forbid_tool_tokens().unwrap();
+    assert!(with_stop.constraint.as_ref().is_some_and(|c| crucible_chat::value::py_eq(c, &expected_mask)));
     assert_eq!(with_stop.stop, vec!["DONE"]);
 
     for (thinking, want_reasoning) in [(true, 1i64), (false, 0i64)] {

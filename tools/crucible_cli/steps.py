@@ -1,23 +1,26 @@
 """./crucible setup: resumable steps. Each step checks its own result on the disk, so a re-run continues."""
 import json
+import os
 import time
+from dataclasses import replace
 from pathlib import Path
 
-from . import doctor, kernelparams, keyfile, launch, logcause, options, packs, private_dir, rocm, runtime as runtime_mod, service, settings as settings_mod
+from . import doctor, kernelparams, keyfile, launch, logcause, options, private_dir, release as release_mod, rocm, runtime as runtime_mod, service, settings as settings_mod, sidecars
 from .files import Sandbox
 from .launch import process_env
 
-ORDER = ("check", "venv", "download", "build", "config", "start", "test")
-NEEDS = {"download": ("venv",), "ngram16": ("venv",), "abliterated": ("venv",),
-         "start": ("venv", "download", "ngram16", "abliterated", "build", "config"),
+ORDER = ("check", "build", "download", "config", "start", "test")
+NEEDS = {"download": ("build",), "ngram16": ("venv", "download"), "abliterated": ("venv", "download"),
+         "trunk": ("download",), "start": ("build", "download", "ngram16", "abliterated", "trunk", "config"),
          "test": ("start",), "service": ("test",)}
 WHAT = {
     "runtime": "download the private ROCm runtime into .crucible (no root, no system change)",
     "check": "check the machine",
-    "venv": "make the Python environment in .venv",
-    "download": "download the pack",
+    "venv": "make the Python environment in .venv (for --ngram16 and --abliterated)",
+    "download": "download the model with crucible pull (skipped when it is on the disk)",
     "ngram16": "download the source and build the 16-bit n-gram table (--ngram16)",
     "abliterated": "download the pinned sidecar of the abliterated mode (--abliterated)",
+    "trunk": "download the full-k54 trunk of nemochonk (--nemo-trunk)",
     "build": "get the engine (the release engine, or a build with make)",
     "config": "write the configuration in .crucible",
     "start": "start the server",
@@ -29,10 +32,20 @@ IMPORTS = "import numpy, tokenizers, huggingface_hub, jinja2, PIL"
 
 HINT = "To run it as a service: ./crucible service install"
 
-# Item 10: a failed machine check stops the pack download (about 100 GB) before it starts. These checks do not stop it: a busy
+# Item 10: a failed machine check stops the model download (up to 330 GB) before it starts. These checks do not stop it: a busy
 # GPU or port passes when the other program stops, setup makes the key file itself, and the disk check blocks the download already.
 DOWNLOAD_GOES_ON = frozenset({"gpu-free", "port", "key-file", "disk-models", "pack", "engine"})
-ANYWAY_QUESTION = "These checks failed, so the server cannot start yet. Download the pack anyway? (y/N)"
+ANYWAY_QUESTION = "These checks failed, so the server cannot start yet. Download the model anyway? (y/N)"
+
+
+# Setup makes these files in the same run, so a missing one is not a failure yet. The step itself reports a failure.
+MADE_BY_SETUP = frozenset({"ngram16", "abliterated", "nemo-trunk"})
+
+
+def run_checks(host, s, **kw):
+    """The doctor checks at the start of a setup run."""
+    return [replace(r, status="skip", detail="setup makes it in this run", fix="", blocks=())
+            if r.status == "fail" and r.id in MADE_BY_SETUP else r for r in doctor.run_checks(host, s, **kw)]
 
 
 def download_stoppers(results):
@@ -60,12 +73,16 @@ class Setup:
             roots.append(s.api_key_file.parent)  # the folder of the key file, and nothing else outside the repo
         if getattr(s, "abliterated", False) and s.ablation_dir is not None:
             roots.append(s.ablation_dir)  # the sidecar of the abliterated mode
+        if getattr(s, "full_trunk", False):
+            roots.append(s.trunk_root)
         self.box = Sandbox(roots)
         self.state_file = s.work / "setup-state.json"
         self.state = self._load()
         self.say = host.out
         self.proc = None
+        self.models = ()  # the model IDs of the server, from the test step
         self.blocked = {}
+        self.gated = {}  # the steps that the download gate stopped; a later _block keeps them
 
     # state ------------------------------------------------------------------------------------------
     def _load(self):
@@ -80,7 +97,7 @@ class Setup:
     def _record(self, step, status, seconds=0.0, detail=""):
         self.state["steps"][step] = {"status": status, "seconds": round(seconds, 1), "detail": detail,
                                      "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.host.clock()))}
-        self.state["pack"] = self.s.pack
+        self.state["model"], self.state["pack"] = self.s.model, self.s.pack
         self.box.write_json(self.state_file, self.state)
 
     def _log(self, name):
@@ -89,10 +106,22 @@ class Setup:
     # driver -----------------------------------------------------------------------------------------
     @property
     def order(self):
+        if self.s.entry is None:
+            return ("check", "config")
+        wanted = (("venv", self.s.needs_venv), ("ngram16", self.s.ngram16), ("abliterated", self.s.abliterated),
+                  ("trunk", self.s.full_trunk))
+        extra = tuple(name for name, on in wanted if on)
         order = ORDER + (("service",) if self.service == "yes" else ())
-        extra = tuple(name for name in ("ngram16", "abliterated") if getattr(self.s, name, False))
         i = order.index("download") + 1
         return order[:i] + extra + order[i:]
+
+    def headline(self):
+        """The first line of a run and of a dry run."""
+        s = self.s
+        if s.entry is None:
+            return f"No model is selected. Setup writes the settings for {s.base_url} in {s.work} and downloads no model."
+        e = s.entry
+        return f"Model: {s.model} ({e.display_name} {e.bpw}, {e.repo_display}), license {e.license}, server on {s.base_url}, work folder {s.work}"
 
     def plan(self):
         self.say("Setup plan:")
@@ -104,10 +133,10 @@ class Setup:
     def run(self):
         h, s = self.host, self.s
         t_all = h.clock()
-        done_before = [k for k in ("venv", "download", "build") if self.state["steps"].get(k, {}).get("status") == "done"]
+        done_before = [k for k in ("build", "download", "venv") if self.state["steps"].get(k, {}).get("status") == "done"]
         if done_before:
             self.say("Resuming: " + ", ".join(done_before) + " finished in an earlier run; each is checked again and skipped when complete.")
-        self.say(f"Pack {s.pack} ({s.spec.revision}), server on {s.base_url}, work folder {s.work}")
+        self.say(self.headline())
         if s.state_dir is not None:
             self.say(settings_mod.write_limit_line(s))
         elif s.state_off_yarn:
@@ -148,6 +177,9 @@ class Setup:
             self._report_failures(results, failed)
             self.say("Run ./crucible setup again after the fix. Finished steps are not repeated.")
             return 1
+        if s.entry is None:
+            self._final_no_model(results)
+            return 0
         self._final(total)
         return 0
 
@@ -197,7 +229,8 @@ class Setup:
     def _download_gate(self, results):
         """Item 10: stop the pack download when a machine check failed, or ask on a terminal (Enter means no)."""
         bad = download_stoppers(results)
-        if not bad or "download" in self.blocked or self.download_anyway or packs.verify(self.s.ckpt)[0] == "ok":
+        if not bad or "download" in self.blocked or self.download_anyway or self.s.entry is None \
+                or self.s.model_state()[0] == "ok":
             return
         ids = ", ".join(r.id for r in bad)
         self.say(f"[check] {len(bad)} check(s) failed before the download of about {self.s.spec.download_gb} GB: {ids}.")
@@ -206,9 +239,10 @@ class Setup:
             if answer.strip().lower() in ("y", "yes"):
                 return
         why = (f"check failed: {ids}. Fix it, then run setup again; or add --download-anyway to download first")
-        self.blocked["download"] = why
+        self.gated["download"] = why
         if getattr(self.s, "ngram16", False) and not settings_mod.ngram16_ready(self.s):
-            self.blocked.setdefault("ngram16", why)
+            self.gated["ngram16"] = why
+        self.blocked = {**self.gated, **self.blocked}
 
     def _block(self, results):
         steps = {}
@@ -216,7 +250,13 @@ class Setup:
             if r.status == "fail":
                 for step in r.blocks:
                     steps.setdefault(step, []).append(r.id)
-        self.blocked = {k: "check failed: " + ", ".join(v) for k, v in steps.items()}
+        self.blocked = {**{k: "check failed: " + ", ".join(v) for k, v in steps.items()}, **self.gated}
+
+    def _final_no_model(self, results):
+        if any(r.status == "fail" and r.blocks for r in results):
+            self._report_failures(results, [])
+        self.say("")
+        self.say(f"The settings are in {self.s.work}. " + doctor.NO_MODEL_FIX)
 
     def _report_failures(self, results, failed):
         fails = [r for r in results if r.status == "fail" and r.blocks]
@@ -232,8 +272,9 @@ class Setup:
                 shown.add(r.fix)
                 for line in r.fix.split("\n"):
                     self.say("    " + line)
-        self.say("")
-        self.say("Steps not finished: " + ", ".join(failed))
+        if failed:
+            self.say("")
+            self.say("Steps not finished: " + ", ".join(failed))
 
     def _final(self, total):
         s = self.s
@@ -243,6 +284,8 @@ class Setup:
             return
         self.say("Crucible is ready.")
         self.say(f"  Base URL: {s.base_url}/v1")
+        if self.models:
+            self.say("  Models: " + ", ".join(self.models))
         self.say(f'  {keyfile.client_words(s)}')
         if getattr(s, "abliterated", False):
             self.say("  Abliterated mode: " + options.ABL_SELECT)
@@ -260,8 +303,8 @@ class Setup:
 
     # steps ------------------------------------------------------------------------------------------
     def step_check(self, results):
-        results.extend(doctor.run_checks(self.host, self.s, measure=self.measure_disk,
-                                         offer_private_runtime=self.runtime != "no"))
+        results.extend(run_checks(self.host, self.s, measure=self.measure_disk,
+                                  offer_private_runtime=self.runtime != "no"))
         bad = [r for r in results if r.status == "fail"]
         for r in results:
             if r.status in ("fail", "warn"):
@@ -294,22 +337,41 @@ class Setup:
         return "made .venv"
 
     def step_download(self, results):
+        """crucible pull puts the model in the Hugging Face cache (or in --models-dir) and prints its folder. The binary is
+        there after the build step, so the download needs no Python packages."""
         h, s = self.host, self.s
-        state, detail = packs.verify(s.ckpt)
-        if state == "ok":
-            return "the pack is on the disk"
-        self.box.mkdir(s.models_dir)
-        self.say(f"  Downloading about {s.spec.download_gb} GB to {s.ckpt}. A stopped download continues when you run setup again.")
-        hf = s.venv / "bin" / "hf"
-        argv = [str(hf), "download", packs.REPO, "--revision", s.spec.revision, "--local-dir", str(s.ckpt)]
-        res = h.runner.run(argv, cwd=s.repo, log=self._log("download.log"), echo=True)
+        if s.model_state()[0] == "ok":
+            s.model_path = self._snapshot_word(s.ckpt)
+            return "the model is on the disk"
+        if not s.server.is_file():
+            raise StepFailed(f"the server binary {s.server} is missing, and it does the download. Install a release with "
+                             "install.sh, or run make crucible.")
+        old = s.pack_folder
+        if old is not None and old.is_dir():
+            self.say(f"  {old} is an incomplete download of an earlier release. Setup does not use it and does not remove it.")
+        env = {}
+        if s.custom_models_dir:
+            self.box.mkdir(s.models_dir)
+            env["HF_HUB_CACHE"] = str(s.models_dir)
+        if s.runtime_lib is not None:
+            env["LD_LIBRARY_PATH"] = str(s.runtime_lib)
+        self.say(f"  Downloading about {s.spec.download_gb} GB to {s.model_folder} (crucible pull {s.model}). A stopped "
+                 "download continues when you run setup again.")
+        res = h.runner.run([str(s.server), "pull", s.model], cwd=s.repo, env=process_env(h.env, env),
+                           log=self._log("download.log"), echo=True)
         if res.rc != 0:
             raise StepFailed(f"the download stopped (log: {s.work / 'download.log'}). Run setup again: it continues. "
                              + res.out[-200:])
-        state, detail = packs.verify(s.ckpt)
+        folder = next((x.strip() for x in reversed(res.out.splitlines()) if x.startswith("/")), None)
+        s.model_path = folder
+        state, detail = s.model_state()
         if state != "ok":
             raise StepFailed(detail + ". Run setup again: it continues.")
-        return "downloaded"
+        return f"downloaded to {s.ckpt}"
+
+    def _snapshot_word(self, folder):
+        """The folder for config.json. An older pack folder in the models folder needs no word: ckpt finds it."""
+        return None if folder == self.s.pack_folder else str(folder)
 
     def step_ngram16(self, results):
         """--ngram16: tools/ngram16/fetch.py downloads the source (each file checked by sha256), builds the table, checks
@@ -340,28 +402,22 @@ class Setup:
         h, s = self.host, self.s
         if settings_mod.ablation_ready(s):
             note = f"in place: {s.ablation_file}"
+        elif s.model in sidecars.ABLATIONS:
+            if s.needs_venv:
+                self.say(f"  Making {s.ablation_file.name}. This can take a few minutes.")
+            try:
+                sidecars.install_ablation(h, s, self.box, lambda: self._log("abliterated.log"))
+            except sidecars.SidecarFailed as exc:
+                raise StepFailed(f"{exc} To go on without it, use --abliterated no.") from None
+            note = f"checked by sha256: {s.ablation_file}"
         else:
-            src_dir = s.ablation_dir / options.ABL_SOURCE_FOLDER
-            src = src_dir / options.ABL_FILE
-            if not settings_mod.ablation_ready(s, src, "3.05"):
-                self.box.mkdir(src_dir)
-                argv = [str(s.venv / "bin" / "hf"), "download", options.ABL_REPO, options.ABL_FILE,
-                        options.ABL_LICENSE_FILE, "--revision", options.ABL_REVISION, "--local-dir", str(src_dir)]
-                res = h.runner.run(argv, cwd=s.repo, log=self._log("abliterated.log"))
-                if res.rc != 0:
-                    raise StepFailed(f"the download of the sidecar stopped (log: {s.work / 'abliterated.log'}). "
-                                     "Run setup again, or use --abliterated no. " + res.out[-200:])
-                if not settings_mod.ablation_ready(s, src, "3.05"):
-                    if src.exists() and not src.is_symlink():
-                        self.box.remove(src)
-                    raise StepFailed(f"the sidecar from {options.ABL_REPO} does not have the pinned sha256 "
-                                     f"{options.ABL_SHA256['3.05'][:16]}... The file was removed. Use --abliterated no.")
-            lic = src_dir / options.ABL_LICENSE_FILE
-            if not _sha_ok(lic, options.ABL_LICENSE_SHA256):
-                if lic.exists() and not lic.is_symlink():
-                    self.box.remove(lic)
-                raise StepFailed(f"the LICENSE file of {options.ABL_REPO} is missing or does not have the pinned sha256 "
-                                 f"{options.ABL_LICENSE_SHA256[:16]}... (the {options.ABL_LICENSE}). Use --abliterated no.")
+            source = options.flashnext_source()
+            src_dir = s.ablation_dir / source.folder
+            src, lic = src_dir / options.ABL_FILE, src_dir / options.ABL_LICENSE_FILE
+            try:
+                sidecars.fetch(h, self.box, source, src_dir)
+            except sidecars.SidecarFailed as exc:
+                raise StepFailed(f"{exc} To go on without it, use --abliterated no.") from None
             if s.pack == "4.05":
                 out = s.ablation_file.parent
                 self.box.mkdir(out)
@@ -377,17 +433,44 @@ class Setup:
         self._block(results)
         return note
 
+    def step_trunk(self, results):
+        """--nemo-trunk full-k54: the pinned trunk files, each checked by sha256."""
+        s = self.s
+        size = f"{sidecars.TRUNK.size / 1e9:.2f} GB"
+        if not sidecars.complete(sidecars.TRUNK, s.trunk_dir, quick=True):
+            self.say(f"  Downloading {size} to {s.trunk_dir}.")
+        try:
+            made = sidecars.fetch(self.host, self.box, sidecars.TRUNK, s.trunk_dir)
+        except sidecars.SidecarFailed as exc:
+            raise StepFailed(f"{exc} To go on without it, use --nemo-trunk stock.") from None
+        results[:] = [r for r in results if r.id != "nemo-trunk"] + doctor.trunk_results(s)
+        self._block(results)
+        return f"checked by sha256: {s.trunk_dir}" if made else f"in place: {s.trunk_dir}"
+
+    def _make_words(self):
+        """The make program and its environment."""
+        h = self.host
+        rocm_path = h.env.get("ROCM_PATH")
+        return h.which("make") or "make", process_env(h.env, {"ROCM_PATH": rocm_path}) if rocm_path else None
+
     def step_build(self, results):
         h, s = self.host, self.s
-        srv_bin = s.repo / "build/crucible"
-        if s.engine.is_file() and srv_bin.is_file() and self.state["steps"].get("build", {}).get("status") == "done":
-            return "already built (delete build/ to build again)"
         rel = doctor.release_engine(s.repo)
-        if rel:
+        if rel and doctor.engine_ready(s, rel):
             return f"release engine {rel['tag']} (verified)"
-        make = h.which("make") or "make"
-        env = {"ROCM_PATH": h.env["ROCM_PATH"]} if h.env.get("ROCM_PATH") else {}
-        env = process_env(h.env, env) if env else None
+        srv_bin = s.repo / "build/crucible"
+        plugin = s.plugin
+        if doctor.engine_ready(s, rel):
+            if (srv_bin.is_file() and not srv_bin.is_symlink()
+                    and plugin is not None and plugin.is_file() and not plugin.is_symlink()):
+                if self.state["steps"].get("build", {}).get("status") == "done":
+                    return "already built (delete build/ to build again)"
+                return f"{srv_bin} and {plugin}"
+            if (s.flashnext and srv_bin.is_file() and not srv_bin.is_symlink()
+                    and s.engine.is_file() and not s.engine.is_symlink()
+                    and self.state["steps"].get("build", {}).get("status") == "done"):
+                return "already built (delete build/ to build again)"
+        make, env = self._make_words()
         log = self._log("build.log")
         if s.jobs <= 1:
             self.say("  Building with 1 compile job with the ROCm 10.2+ compiler. "
@@ -396,19 +479,22 @@ class Setup:
             self.say(f"  Building with {s.jobs} compile jobs; with 8 jobs a first build took 4 to 6 minutes on our "
                      f"build machine. Each job needs its own memory: lower --jobs if the machine runs out of memory. "
                      f"Log: {s.work / 'build.log'}")
-        argv = [make, f"-j{s.jobs}", "engine", "crucible"]
+        plugin_target = f"build/lib/libcrucible_{s.family}.so"
+        argv = [make, f"-j{s.jobs}", "crucible", plugin_target]
         res = h.runner.run(argv, cwd=s.repo, env=env, log=log)
-        if res.rc != 0 and "argument facts drift" in res.out:
-            self.say("  The build stopped with 'argument facts drift' (another ROCm build). Building again with SPLIT=0 (slower).")
-            res = h.runner.run(argv + ["SPLIT=0"], cwd=s.repo, env=env, log=log)
-        if res.rc != 0 or s.engine.is_symlink() or not s.engine.is_file() or srv_bin.is_symlink() or not srv_bin.is_file():
+        if (res.rc != 0 or srv_bin.is_symlink() or not srv_bin.is_file()
+                or plugin.is_symlink() or not plugin.is_file()):
             raise StepFailed(
-                f"make failed to build build/engine/crucible and build/crucible (log: {s.work / 'build.log'}). "
+                f"make failed to build build/crucible and {plugin_target} (log: {s.work / 'build.log'}). "
                 "Last lines: " + res.out[-400:]
             )
+        rec = s.repo / release_mod.RECORD
+        if os.path.lexists(rec):
+            box = Sandbox([s.repo / "build/engine"])
+            box.unlink(rec, missing_ok=True)
         results[:] = [r for r in results if r.id != "engine"] + doctor.engine_results(s)
         self._block(results)
-        return "built build/engine/crucible and build/crucible"
+        return f"built build/crucible and {plugin_target}"
 
     def step_config(self, results):
         s = self.s
@@ -426,13 +512,17 @@ class Setup:
         if s.state_dir is not None:
             self.box.write_text(settings_mod.state_marker_path(s.repo), settings_mod.state_marker_text(s.state_dir))
         if s.api_key_file is not None:
-            self.box.check(s.api_key_file)
-            if keyfile.ensure_key(self.host, s.api_key_file):
+            try:
+                made = keyfile.make_or_check(s.api_key_file, private_folder=s.api_key_file == keyfile.default_path(self.host))
+            except keyfile.KeyFileError as problem:
+                raise StepFailed(str(problem)) from None
+            if made == "made":
                 self.say(f"  Made the API key file {s.api_key_file}. The key is in that file only.")
             # step_check ran before the key existed: ask the key-file check again, so that a key made now does not block the start.
             results[:] = [r for r in results if r.id != "key-file"] + doctor.key_file_results(s)
             self._block(results)
-        config, serve = s.to_json(), launch.serve_script(s, s.venv_python)
+        config = s.to_json()
+        serve = launch.serve_script(s, s.launch_python) if s.entry else None
         old = self._read(s.work / "config.json"), self._read(s.work / "serve.sh")
         changed = old != (json.dumps(config, indent=2, sort_keys=True) + "\n", serve)
         self.config_changed = changed
@@ -442,6 +532,9 @@ class Setup:
             self.state[service.PENDING_KEY] = True
             self.box.write_json(self.state_file, self.state)
         self.box.write_json(s.work / "config.json", config)
+        if serve is None:
+            self.box.remove(s.work / "serve.sh")  # it starts the model of an earlier setup
+            return f"{s.work}/config.json"
         self.box.write_text(s.work / "serve.sh", serve, executable=True)
         return f"{s.work}/config.json and serve.sh"
 
@@ -496,14 +589,14 @@ class Setup:
         if pid is not None and h.runner.alive(pid):
             self.say(f"  The server from an earlier run is still running (process {pid}).")
         else:
-            if not s.engine.exists() and not doctor.release_engine(s.repo):
-                raise StepFailed(f"the engine binary {s.engine} is missing.\n" + doctor.engine_missing_fix(s))
+            if not doctor.engine_ready(s):
+                raise StepFailed(f"{doctor.missing_engine(s)} is missing.\n" + doctor.plugin_fix(s))
             causes = logcause.last_stop(s.work / "server.log")
             if causes:
                 self.say(f"  The last server stopped. From {s.work / 'server.log'}:")
                 for line in causes:
                     self.say("    " + line)
-            env, argv = launch.server_command(s, s.venv_python)
+            env, argv = launch.server_command(s)
             proc = h.runner.spawn(argv, cwd=s.repo, env=process_env(h.env, env), log=self._log("server.log"))
             pid = proc.pid
             self.box.write_text(s.work / "server.pid", f"{pid} {int(h.clock())}\n")
@@ -553,20 +646,13 @@ class Setup:
         text = " ".join(res["text"].split())[:80]
         note = f"first token after {res['first_token_s']:.2f} s, {res['tokens']} tokens in {res['total_s']:.2f} s"
         self.say(f"  Reply: {text!r}")
+        self.models = launch.advertised_models(h, s)
         if self.smoke:
             pid = self._pid()
             if pid is not None:
                 h.runner.terminate(pid)
                 self.box.remove(s.work / "server.pid")
         return note
-
-
-def _sha_ok(path, want):
-    """True when PATH is a plain file with the sha256 WANT."""
-    try:
-        return not path.is_symlink() and path.is_file() and settings_mod.file_sha256(path) == want
-    except OSError:
-        return False
 
 
 def stop(host, s):

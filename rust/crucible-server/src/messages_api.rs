@@ -11,7 +11,7 @@ use crate::dict;
 use crate::error::{ApiError, Fail, Res};
 use crate::pyval::{as_int, uuid4_hex};
 use crate::request::Request;
-use crate::wire::{Adapter, OutView, Sink, Wire};
+use crate::wire::{Adapter, OutView, Part, Sink, Wire};
 use crucible_chat::{pyjson, Dict, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -396,17 +396,18 @@ impl Sink for MessagesSink {
             let text = if self.omit_thinking { Value::str("") } else { reasoning.clone() };
             content.push(Value::Dict(dict! {"type" => "thinking", "thinking" => text, "signature" => ""}));
         }
-        if let Some(text) = message.get("content").filter(|v| v.truthy()) {
-            content.push(Value::Dict(dict! {"type" => "text", "text" => text.clone()}));
-        }
-        if let Some(Value::List(calls)) = message.get("tool_calls") {
-            for call in calls {
-                let function = call.get("function").unwrap_or(&null);
-                content.push(Value::Dict(dict! {"type" => "tool_use",
-                "id" => call.get("id").cloned().unwrap_or(Value::Null),
-                "name" => function.get("name").cloned().unwrap_or(Value::Null),
-                "input" => call_input(function.get("arguments").unwrap_or(&null)), "caller" => dict! {"type" => "direct"}}));
-            }
+        for part in out.parts(message) {
+            content.push(Value::Dict(match part {
+                Part::Text(text) => dict! {"type" => "text", "text" => text},
+                Part::Call(call) => {
+                    let function = call.get("function").unwrap_or(&null);
+                    dict! {"type" => "tool_use",
+                    "id" => call.get("id").cloned().unwrap_or(Value::Null),
+                    "name" => function.get("name").cloned().unwrap_or(Value::Null),
+                    "input" => call_input(function.get("arguments").unwrap_or(&null)),
+                    "caller" => dict! {"type" => "direct"}}
+                }
+            }));
         }
         let (reason, matched) = stop_fields(choice.get("finish_reason").unwrap_or(&null), out);
         let chat_usage = body.get("usage").unwrap_or(&null);
@@ -428,6 +429,11 @@ impl Adapter for Messages {
     }
     fn chat_body(&self, body: &Value) -> Result<Value, ApiError> {
         chat_body(body)
+    }
+    fn prompt_request(&self, mut request: Request, api_body: &Value) -> Result<Request, ApiError> {
+        request.cache_breakpoints =
+            anthropic::extract_cache_breakpoints_with_messages(api_body, &request.messages);
+        Ok(request)
     }
     /// output(handler, service, request, prompt_ids): the sink of the request's CompletionResponse.
     fn sink(&self, request: &Request, api_body: &Value) -> Box<dyn Sink> {
@@ -551,7 +557,7 @@ mod tests {
     }
 
     fn view(prompt_count: i64, matched: Option<&str>) -> OutView {
-        OutView { prompt_count, matched: matched.map(str::to_string) }
+        OutView { prompt_count, matched: matched.map(str::to_string), ..Default::default() }
     }
 
     fn chunk(text: &str) -> Dict {
@@ -966,5 +972,83 @@ event: message_stop\ndata: {{\"type\": \"message_stop\"}}\n\n"
         assert_eq!(PATH, crate::handler::MESSAGES_PATH);
         assert_eq!(adapter.format_field(), "output_config.format");
         assert!(!adapter.render_strict());
+    }
+
+    #[test]
+    fn prompt_request_populates_cache_breakpoints_without_polluting_chat_body() {
+        let body = j(r#"{
+            "model": "m",
+            "max_tokens": 16,
+            "system": [
+                {"type": "text", "text": "Static rules. ", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "Dynamic tail."}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        }"#);
+        let converted = chat_body(&body).expect("chat_body");
+        let serialized = pyjson::dumps(&converted);
+        assert!(!serialized.contains("cache_control"));
+        assert!(!serialized.contains("cache_breakpoints"));
+        let req = adapter().prompt_request(Request::new("chat", "m", 16, 0), &body).expect("prompt_request");
+        assert_eq!(
+            req.cache_breakpoints,
+            vec![crate::request::CacheBreakpoint::MessagePart {
+                msg_idx: 0,
+                part_idx: 0,
+                text_byte_end: Some("Static rules. ".len()),
+            }]
+        );
+    }
+
+    #[test]
+    fn prompt_request_aligns_reordered_multimodal_tool_result_breakpoints() {
+        // M1: when vision.reorder_tool_results == true (Qwen4/GLM), parallel multimodal tool_results
+        // arriving out of assistant tool_calls order are reordered by tool_requests::chat_messages.
+        // Breakpoint indices must follow tool_call_id into the normalized request.messages.
+        let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        let body = j(&format!(
+            r#"{{
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [
+                    {{"role": "user", "content": "inspect both"}},
+                    {{"role": "assistant", "content": [
+                        {{"type": "tool_use", "id": "call_a", "name": "view", "input": {{}}}},
+                        {{"type": "tool_use", "id": "call_b", "name": "view", "input": {{}}}}
+                    ]}},
+                    {{"role": "user", "content": [
+                        {{"type": "tool_result", "tool_use_id": "call_b", "content": [
+                            {{"type": "text", "text": "B caption", "cache_control": {{"type": "ephemeral"}}}},
+                            {{"type": "image", "source": {{"type": "base64", "media_type": "image/png", "data": "{tiny_png_b64}"}}}}
+                        ], "cache_control": {{"type": "ephemeral"}}}},
+                        {{"type": "tool_result", "tool_use_id": "call_a", "content": [
+                            {{"type": "text", "text": "A caption", "cache_control": {{"type": "ephemeral"}}}},
+                            {{"type": "image", "source": {{"type": "base64", "media_type": "image/png", "data": "{tiny_png_b64}"}}}}
+                        ], "cache_control": {{"type": "ephemeral"}}}}
+                    ]}}
+                ]
+            }}"#
+        ));
+        let converted = chat_body(&body).expect("chat_body");
+        let vision = crate::vision::VisionSettings { reorder_tool_results: true, ..crate::vision::VisionSettings::default() };
+        let mut opts = crate::api::ValidateOptions::new("m");
+        opts.vision = Some(vision.to_value());
+        let validated = crate::api::validate_request(&converted, "chat", &opts).expect("validate_request");
+        // Reordered: 0=user, 1=assistant, 2=tool(call_a), 3=tool(call_b).
+        assert_eq!(validated.messages[2].get("tool_call_id").and_then(Value::as_str), Some("call_a"));
+        assert_eq!(validated.messages[3].get("tool_call_id").and_then(Value::as_str), Some("call_b"));
+
+        let req = adapter().prompt_request(validated, &body).expect("prompt_request");
+        assert_eq!(
+            req.cache_breakpoints,
+            vec![
+                // The client sent call_a after the marks of call_b, and it is in front of call_b now. So these marks end
+                // the prefix before call_a.
+                crate::request::CacheBreakpoint::Message(1),
+                crate::request::CacheBreakpoint::Message(1),
+                crate::request::CacheBreakpoint::MessagePart { msg_idx: 2, part_idx: 0, text_byte_end: None },
+                crate::request::CacheBreakpoint::Message(2),
+            ]
+        );
     }
 }

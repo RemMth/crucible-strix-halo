@@ -5,13 +5,17 @@ use super::payload::{Payload, Prompt};
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::Res;
 use crucible_chat::{Dict, Value};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The pixel files of one image request (server/pixel_files.py PixelFiles). remove() is idempotent.
 pub trait PixelFiles: Send + Sync {
     fn paths(&self) -> Vec<String>;
     fn remove(&self);
+    /// The same files for one more job. They stay until each owner removed them. None: write new files.
+    fn share(&self) -> Option<Box<dyn PixelFiles>> {
+        None
+    }
 }
 
 /// server/backend.py: Job
@@ -27,9 +31,17 @@ pub struct SchedJob {
     successor: Mutex<Option<Weak<SchedJob>>>,
     pub pixels: Option<Box<dyn PixelFiles>>,
     think_cap: Mutex<Option<i64>>,
+    /// The engine holds this request at its think cap. The worker sets it before the client sees the last token.
+    held: AtomicBool,
     pub bounded_at: Option<i64>,
     pub markers: [i64; 3],
     pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
+    /// The first choice of the same n > 1 request (fork.rs). Weak: the leader holds its siblings until the worker
+    /// takes them.
+    pub(super) fork_of: Option<Weak<SchedJob>>,
+    siblings: Mutex<Vec<Arc<SchedJob>>>,
+    /// The place of the request in the order in which the worker took the requests. A group has one place.
+    pub(super) arrival: AtomicU64,
     /// True when the loaded engine runs fresh prompt prefill with native experts (`think_moe_start` ready).
     pub native_think_prefill: bool,
     pub tool_match: Mutex<usize>,
@@ -53,6 +65,7 @@ pub struct JobParts {
     pub markers: [i64; 3],
     pub tool_seqs: Option<(Vec<i64>, Vec<i64>)>,
     pub native_think_prefill: bool,
+    pub(super) fork_of: Option<Weak<SchedJob>>,
 }
 
 impl JobParts {
@@ -68,6 +81,7 @@ impl JobParts {
             markers: lines::MARKERS,
             tool_seqs: None,
             native_think_prefill: false,
+            fork_of: None,
         }
     }
 }
@@ -88,9 +102,13 @@ impl SchedJob {
             successor: Mutex::new(None),
             pixels: parts.pixels,
             think_cap: Mutex::new(parts.think_cap),
+            held: AtomicBool::new(false),
             bounded_at: parts.bounded_at,
             markers: parts.markers,
             tool_seqs: parts.tool_seqs,
+            fork_of: parts.fork_of,
+            siblings: Mutex::new(vec![]),
+            arrival: AtomicU64::new(0),
             native_think_prefill: parts.native_think_prefill,
             tool_match: Mutex::new(tool_match),
             session_key: AtomicU64::new(0),
@@ -129,12 +147,41 @@ impl SchedJob {
         *lock(&self.successor) = Some(Arc::downgrade(job));
     }
 
+    pub(super) fn set_siblings(&self, siblings: Vec<Arc<SchedJob>>) {
+        *lock(&self.siblings) = siblings;
+    }
+
+    pub(super) fn siblings(&self) -> Vec<Arc<SchedJob>> {
+        lock(&self.siblings).clone()
+    }
+
+    pub(super) fn take_siblings(&self) -> Vec<Arc<SchedJob>> {
+        std::mem::take(&mut *lock(&self.siblings))
+    }
+
+    /// The queue tokens that this job reserves. The leader of an n > 1 request reserves the one shared prompt.
+    pub(super) fn reserved_tokens(&self) -> i64 {
+        if self.fork_of.is_some() {
+            0
+        } else {
+            self.ids_len()
+        }
+    }
+
     pub fn think_cap_value(&self) -> Option<i64> {
         *lock(&self.think_cap)
     }
 
     pub fn set_think_cap(&self, cap: Option<i64>) {
         *lock(&self.think_cap) = cap;
+    }
+
+    pub(super) fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_held(&self, held: bool) {
+        self.held.store(held, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -185,7 +232,11 @@ impl SchedJob {
     /// and shares KV prefixes, slot affinity, and prefill batches with stock turns.
     pub(super) fn thinking_routes(&self) -> Option<[i64; 6]> {
         let field = |key: &str| lines::int_of(self.payload.fields.get(key));
-        let k = field("think_moe_top_k")?;
+        let k = match field("think_moe_top_k") {
+            Some(k) => k,
+            None if field("think_moe_start").is_some() || field("think_moe_end").is_some() => 0,
+            None => return None,
+        };
         let start = field("think_moe_start").unwrap_or(-1);
         let end = field("think_moe_end").unwrap_or(-1);
         let prompt_len = self.ids_len();

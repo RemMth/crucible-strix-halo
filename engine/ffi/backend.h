@@ -58,6 +58,9 @@ struct LoadConfig {
   // Optional BF16 MTP draft overlay for NemoChonk (CLI --draft-overlay / --draft-overlay-sha256).
   std::string draft_overlay;
   std::string draft_overlay_sha256;
+  // Optional external DFlash 2 drafter directory for NemoChonk (CLI --dflash / --dflash-tree).
+  std::string dflash_dir;
+  bool dflash_tree = false;
 };
 
 struct EngineInfo {
@@ -65,6 +68,10 @@ struct EngineInfo {
   bool fake = false;
   bool ablate_request = false;
   bool has_vision = false;
+  bool router_bias = false;
+  bool route_dump = false;
+  bool has_dflash = false;
+  int max_spec = 0;
 };
 
 struct SessionConfig {
@@ -82,6 +89,7 @@ struct SessionConfig {
   uint32_t kv_min_segments = 0;       // 0 => default 2 (lean startup).
   uint32_t kv_max_segments = 0;       // 0 => auto-fit from host UMA headroom.
   double kv_idle_shrink_seconds = 45.0;  // Zero disables idle contraction, not pressure relief.
+  double kv_cold_max_idle_seconds = 0.0;  // Zero keeps cold pages through idle contraction.
   // Internal C++ test toggle (no CLI/env switch): false keeps flat slots for bit-exact parity tests.
   bool kv_pool_enabled = true;
   std::string state_dir;           // Optional async SSD spill directory (--state-dir).
@@ -89,6 +97,7 @@ struct SessionConfig {
   int state_disk_write_gib_per_day = 300;  // 0 reads only, -1 removes the daily cap.
   int state_disk_max_temp_c = 0;
   int state_disk_write_delay_ms = 0;       // Optional per-page SSD write delay in ms.
+  int prefill_checkpoint_interval = 0;     // 0 => off; positive multiple of 64 => periodic prefill checkpoints.
 };
 
 struct SessionInfo {
@@ -106,6 +115,8 @@ struct SessionInfo {
 struct OpenRequest {
   std::vector<int> ids;
   int max_tokens = 0;
+  // Hold the slot open after this many output tokens (below max_tokens); 0: never. No pass, draft or token goes past it.
+  int pause_at = 0;
   int spec = 0;
   bool default_stop = true;
   std::vector<int> stop_ids;
@@ -118,6 +129,7 @@ struct OpenRequest {
   StateTenant tenant = kLocalTenant;
   std::string cache_control = "auto";
   int cache_prefix_tokens = 0, shared_prefix_tokens = 0;
+  std::vector<int> cache_breakpoints;
   int slot_context = 0;  // 0 => session default info_.context; >0 => explicit per-slot KV capacity
   int lookup = 0, lookup_min = 8;  // Optional batch-v1 prompt lookup.
   bool ablate = false;
@@ -131,6 +143,8 @@ struct OpenRequest {
 
 // Internal session event kind for live mid-generation LIFO pause (not a public C ABI constant).
 inline constexpr int kEventPaused = 6;
+// The request reached pause_at: it keeps its slot, KV rows and recurrent state until Append, ReleaseHold or Close.
+inline constexpr int kEventHeld = 7;
 
 struct Event {
   int kind = 0;
@@ -161,6 +175,11 @@ class SessionBackend {
   // True after a device failure: the state is uncertain and every later call must fail.
   virtual bool Poisoned() const = 0;
   virtual Events Open(uint64_t id, const OpenRequest& request) = 0;
+  virtual bool SupportsFork() const { return false; }
+  // Opens a request that repeats the prompt of the active request donor. The engine copies the slot of the donor when
+  // that gives the state of a prefill of the same prompt, and else runs Open. The OPENED event counts the copied rows
+  // as cached.
+  virtual Events OpenFork(uint64_t id, const OpenRequest& request, uint64_t /*donor*/) { return Open(id, request); }
   virtual Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) = 0;
   // Multi-slot short-prefill batch; default falls back to sequential single-slot Prefill calls.
   virtual Events PrefillBatch(const std::vector<uint64_t>& ids) {
@@ -174,12 +193,25 @@ class SessionBackend {
   virtual Events Step(const std::vector<uint64_t>& ids) = 0;
   virtual Events VerifyStep(const std::vector<uint64_t>& ids) = 0;
   virtual Events SpecStep(uint64_t id) = 0;
+  // Live slot append. Only a held request (kEventHeld) accepts these calls. A refusal changes nothing: the request stays held.
+  virtual bool SupportsAppend() const { return false; }
+  // Reopens the held request in place. request.ids must repeat every committed row and the last output token, then add
+  // at least one ID. All other fields mean what they mean in Open. The OPENED event counts the live rows as cached.
+  virtual Events AppendTokens(uint64_t /*id*/, const OpenRequest& /*request*/) {
+    throw Failure(CRUCIBLE_E_REFUSED, "append is not supported by this engine");
+  }
+  // Decodes on to max_tokens under the same request.
+  virtual void ReleaseHold(uint64_t /*id*/) {
+    throw Failure(CRUCIBLE_E_REFUSED, "append is not supported by this engine");
+  }
   virtual void Settle() = 0;
   // Frees the slot of an active request. The C layer tracks the active requests and calls this only for one of them
   // (BatchSession::Close throws on an inactive request).
   virtual void Close(uint64_t id) = 0;
   // Optional live KV pool telemetry JSON object (empty on non-pooled backends). Non-blocking, zero GPU sync.
   virtual std::string KvPoolStatusJson() { return {}; }
+  // Releases idle KV segments down to target_segments (runtime/kv_pool_release.h; empty on non-pooled backends).
+  virtual std::string KvPoolReleaseJson(uint32_t /*target_segments*/) { return {}; }
   // Optional periodic maintenance hook (idle segment contraction, async spill completion drain).
   virtual void TickMaintenance() {}
 };
@@ -228,13 +260,28 @@ inline int ParseServeDiskLimit(int (*parse)(std::string_view), std::string_view 
   }
 }
 
-inline double ParseKvIdleShrinkSeconds(std::string_view value) {
+inline double ParseKvSeconds(std::string_view value, const char* error) {
   double seconds = 0;
   const auto end = value.data() + value.size();
   const auto parsed = std::from_chars(value.data(), end, seconds);
   if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(seconds) || seconds < 0.0)
-    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "--kv-idle-shrink-seconds must be finite and nonnegative");
+    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, error);
   return seconds;
+}
+
+inline double ParseKvIdleShrinkSeconds(std::string_view value) {
+  return ParseKvSeconds(value, "--kv-idle-shrink-seconds must be finite and nonnegative");
+}
+
+inline double ParseKvColdMaxIdleSeconds(std::string_view value) {
+  return ParseKvSeconds(value, "--kv-cold-max-idle-seconds must be finite and nonnegative");
+}
+
+// The age limit works only through idle contraction, so a delay of 0 leaves it without effect.
+inline void CheckKvColdMaxIdle(double idle_shrink_seconds, double cold_max_idle_seconds) {
+  if (cold_max_idle_seconds > 0.0 && idle_shrink_seconds == 0.0)
+    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                     "--kv-cold-max-idle-seconds needs idle contraction (--kv-idle-shrink-seconds above 0)");
 }
 
 class ServeBackend {

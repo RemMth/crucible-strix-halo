@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bundle_fakes import FAMILIES, FIVE_FAMILIES, FOUR_FAMILIES, PLUGINS, bundle_source
+from bundle_fakes import FAMILIES, FIVE_FAMILIES, FOUR_FAMILIES, PLUGINS, SIX_FAMILIES, bundle_source
 from crucible_cli_fakes import TIMER_CGROUP  # noqa: E402
 from crucible_update_fakes import CANARY, EMAIL, GIT, GIT_ENV, NEW, OLD, STEM, World, git, sha256_bytes, sha256_file, snapshot  # noqa: E402
 
@@ -700,7 +700,8 @@ class SourceBuildTest(Base):
         self.assertEqual(len(w.machine.make_calls), 1)
         argv, cwd = w.machine.make_calls[0]
         self.assertNotEqual(Path(cwd).resolve(), w.dir.resolve(), "the build must not touch the live tree")
-        self.assertEqual((w.dir / "build/engine/crucible").read_text(), "#!/bin/sh\necho built\n")
+        self.assertEqual((w.dir / "build/lib/libcrucible_flashnext.so").read_text(), "built-plugin\n")
+        self.assertEqual((w.dir / "build/crucible").read_text(), "#!/bin/sh\necho built-crucible\n")
         self.assertFalse((w.dir / "build/engine/release.json").exists())
         self.assertEqual((w.dir / "VERSION").read_text(), "0.2.0\n")
 
@@ -1469,10 +1470,16 @@ class CrossVersionBundleTest(Base):
         self._check_transition(FOUR_FAMILIES, FIVE_FAMILIES, bad_health=True)
 
     def test_five_plugin_v0451_upgrades_to_six_plugin_nemochonk_release(self):
-        self._check_transition(FIVE_FAMILIES, FAMILIES)
+        self._check_transition(FIVE_FAMILIES, SIX_FAMILIES)
 
     def test_five_plugin_v0451_to_six_plugin_rolls_back_cleanly_on_health_failure(self):
-        self._check_transition(FIVE_FAMILIES, FAMILIES, bad_health=True)
+        self._check_transition(FIVE_FAMILIES, SIX_FAMILIES, bad_health=True)
+
+    def test_six_plugin_v0550_upgrades_to_seven_plugin_muse_glimmer_release(self):
+        self._check_transition(SIX_FAMILIES, FAMILIES)
+
+    def test_six_plugin_v0550_to_seven_plugin_rolls_back_cleanly_on_health_failure(self):
+        self._check_transition(SIX_FAMILIES, FAMILIES, bad_health=True)
 
     def test_five_plugin_updater_rejects_an_old_member_set_for_the_new_tag(self):
         w = self.world()
@@ -1483,7 +1490,7 @@ class CrossVersionBundleTest(Base):
         self.before = snapshot(w.dir)
         with mock.patch.object(update, "bundle", old), mock.patch.object(release, "bundle", old):
             self.assertEqual(self.update("--yes"), 1, self.out)
-            self.assertIn("all 6 plugins", self.out)
+            self.assertIn("all 7 plugins", self.out)
             self.assertUntouched()
 
     def test_current_updater_upgrades_to_future_plugin_release(self):
@@ -1587,11 +1594,12 @@ class CrossVersionBundleTest(Base):
         serve_v2 = (w.dir / ".crucible/serve.sh").read_text()
         self.assertIn("build/crucible", serve_v2)
         self.assertNotIn("--engine", serve_v2)
-        # Format 2 -> --source-build restores --engine build/engine/crucible in serve.sh.
+        # Format 2 -> --source-build builds the family plugin and keeps plugin serve.sh (no dead --engine).
         self.assertEqual(self.update("--yes", "--tag", OLD, "--source-build"), 0, self.out)
         serve_src = (w.dir / ".crucible/serve.sh").read_text()
-        self.assertIn("--engine", serve_src)
-        self.assertIn("build/engine/crucible", serve_src)
+        self.assertIn("build/crucible", serve_src)
+        self.assertNotIn("--engine", serve_src)
+        self.assertTrue((w.dir / "build/lib/libcrucible_flashnext.so").is_file())
 
     def test_tty_prompt_works_on_non_seekable_pty_without_fd_leak(self):
         import pty

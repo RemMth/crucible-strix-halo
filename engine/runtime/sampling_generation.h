@@ -55,8 +55,13 @@ template <class Engine>
 std::pair<int, float> SampledDraftPick(Engine& eng, int rows, const sampling::Options& options,
                                        const sampling::PenaltyHistory& history, uint64_t position) {
   if constexpr (requires { eng.DraftShortlistPacket(rows, options); }) {
+    auto spec_opts_for = [&](const sampling::Options& base) {
+      sampling::Options spec_opts = base;
+      if (spec_opts.DryActive()) spec_opts.dry_penalty_cap = double(history.DryMaxPenalty(base));
+      return spec_opts;
+    };
     if (sampling::CanPenaltyShortlist(options)) {
-      if (const sampling::ShortlistPacket* pkt = eng.DraftShortlistPacket(rows, options)) {
+      if (const sampling::ShortlistPacket* pkt = eng.DraftShortlistPacket(rows, spec_opts_for(options))) {
         if (auto dist = sampling::VerifyShortlistPacket(*pkt, options, history))
           return {dist->KeyedSample(options.seed, position), sampling::ShortlistRawMargin(*pkt)};
       }
@@ -66,7 +71,7 @@ std::pair<int, float> SampledDraftPick(Engine& eng, int rows, const sampling::Op
       sampling::Options draft_opts = options;
       draft_opts.top_k = sampling::kShortlistMaxK;
       if (sampling::CanPenaltyShortlist(draft_opts)) {
-        if (const sampling::ShortlistPacket* pkt = eng.DraftShortlistPacket(rows, draft_opts)) {
+        if (const sampling::ShortlistPacket* pkt = eng.DraftShortlistPacket(rows, spec_opts_for(draft_opts))) {
           if (auto dist = sampling::VerifyShortlistPacket(*pkt, draft_opts, history))
             return {dist->KeyedSample(options.seed, position), sampling::ShortlistRawMargin(*pkt)};
         }
@@ -148,8 +153,9 @@ class SampledGeneration {
         ctoks_.back() = result_.ids.back();
       } else { copy_(stk_, carry_, kWide); ctoks_ = {result_.ids.back()}; }
     }
-    const int copy_span = CopyDepth(eng_, o_.lookup, o_.spec > 0 && !o_.dflash_draft && !o_.conversation);
+    copy_rule_ = RunCopySpan(eng_, o_.lookup, o_.spec > 0 && !o_.dflash_draft && !o_.conversation);
     while (!Done()) {
+      const int copy_span = copy_rule_.Depth();
       if (o_.spec == 0 && !(o_.dflash_draft && o_.lookup > 1)) { Serial(); continue; }
       const int bound = o_.dflash_draft
           ? std::min(std::max(o_.spec, o_.lookup), std::max(0, eng_.Context() - int(eng_.Length()) - 1))
@@ -239,7 +245,7 @@ class SampledGeneration {
     if constexpr (requires { eng_.TargetShortlistPackets(1, 0, sampling::ShortlistRowSpecs{}); }) {
       if (!o_.target_trace && !save && sampling::CanPenaltyShortlist(o_.sampling)) {
         sampling::ShortlistRowSpecs specs{};
-        sampling::FillShortlistRowSpec(specs, 0, o_.sampling, std::nullopt, false);
+        sampling::FillShortlistRowSpec(specs, 0, o_.sampling, std::nullopt, false, &penalties_);
         const auto packets = eng_.TargetShortlistPackets(1, 0, specs);
         if (!packets.empty()) {
           if (auto dist = sampling::VerifyShortlistPacket(packets[0], o_.sampling, penalties_))
@@ -363,7 +369,8 @@ class SampledGeneration {
         if (sampling::CanPenaltyShortlist(o_.sampling) && depth + 1 <= sampling::kShortlistMaxRows) {
           sampling::ShortlistRowSpecs specs{};
           for (int r = 0; r <= depth; ++r)
-            sampling::FillShortlistRowSpec(specs, r, o_.sampling, std::nullopt, false);
+            sampling::FillShortlistRowSpec(specs, r, o_.sampling, std::nullopt, false, &penalties_,
+                                           std::span<const int>(proposals.ids).first(size_t(r)));
           packets = eng_.TargetShortlistPackets(depth + 1, 0, specs);
         }
       } else {
@@ -404,7 +411,7 @@ class SampledGeneration {
     result_.attempted += depth;
     if (proposals.lookup) {
       result_.lookup_accepted += accepted;
-      history_.ObserveCopy(depth, accepted);
+      copy_rule_.Observe(history_, depth, accepted);
     }
     ++result_.forwards;
     metrics_.Accepted(depth, accepted);
@@ -422,6 +429,7 @@ class SampledGeneration {
   std::optional<int> first_;  // the first token, drawn when the prompt's last row is on the host
   sampling::PenaltyHistory penalties_;  // inactive for neutral options
   LookupIndex history_;
+  CopySpan copy_rule_;
   std::vector<int> ctoks_;
   std::vector<float> tail_logits_;
   ConversationResume resume_;

@@ -69,6 +69,60 @@ impl OutputSampling {
     }
 }
 
+/// Structural cache breakpoint extracted during API conversion (for example Anthropic
+/// `cache_control: {"type": "ephemeral"}`), indexing into the converted OpenAI messages or tools.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheBreakpoint {
+    Tool(usize),
+    Message(usize),
+    MessagePart {
+        msg_idx: usize,
+        part_idx: usize,
+        text_byte_end: Option<usize>,
+    },
+}
+
+impl CacheBreakpoint {
+    pub fn to_value(&self) -> Value {
+        match self {
+            CacheBreakpoint::Tool(index) => Value::Dict(dict! {"kind" => "tool", "index" => *index as i64}),
+            CacheBreakpoint::Message(index) => Value::Dict(dict! {"kind" => "message", "index" => *index as i64}),
+            CacheBreakpoint::MessagePart { msg_idx, part_idx, text_byte_end } => Value::Dict(dict! {
+                "kind" => "message_part",
+                "msg_idx" => *msg_idx as i64,
+                "part_idx" => *part_idx as i64,
+                "text_byte_end" => text_byte_end.map(|n| Value::Int(n as i64)).unwrap_or(Value::Null),
+            }),
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Result<CacheBreakpoint, String> {
+        use crate::pyval::as_int;
+        let bad = || "Request.cache_breakpoints: wrong type".to_string();
+        let d = v.as_dict().ok_or_else(bad)?;
+        let usize_at = |k: &str| -> Result<usize, String> {
+            let n = as_int(d.get(k)).ok_or_else(bad)?;
+            usize::try_from(n).map_err(|_| bad())
+        };
+        match d.get("kind").and_then(Value::as_str) {
+            Some("tool") => Ok(CacheBreakpoint::Tool(usize_at("index")?)),
+            Some("message") => Ok(CacheBreakpoint::Message(usize_at("index")?)),
+            Some("message_part") => {
+                let text_byte_end = match d.get("text_byte_end") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(usize::try_from(as_int(Some(v)).ok_or_else(bad)?).map_err(|_| bad())?),
+                };
+                Ok(CacheBreakpoint::MessagePart {
+                    msg_idx: usize_at("msg_idx")?,
+                    part_idx: usize_at("part_idx")?,
+                    text_byte_end,
+                })
+            }
+            _ => Err(bad()),
+        }
+    }
+}
+
 /// The fields of server/api.py Request, in its order. Value holds the fields whose Python type varies.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -130,6 +184,10 @@ pub struct Request {
     pub phase_prompt: Option<i64>,
     /// Continuation phase override: None = infer from first job, Some(true/false) = explicit continuation state.
     pub in_thinking: Option<bool>,
+    /// The seed of each choice when n > 1 (seed is the first one). Empty: the request has one choice.
+    pub choice_seeds: Vec<u64>,
+    /// Structural cache breakpoints extracted from API hints (e.g. Anthropic cache_control: ephemeral).
+    pub cache_breakpoints: Vec<CacheBreakpoint>,
 }
 
 impl Request {
@@ -187,7 +245,15 @@ impl Request {
             think_moe_alpha_norm: false,
             phase_prompt: None,
             in_thinking: None,
+            choice_seeds: vec![],
+            cache_breakpoints: vec![],
         }
+    }
+
+    /// The request of each choice: a request with one choice and the seed of that choice.
+    pub fn choices(&self) -> Vec<Request> {
+        let one = Request { choice_seeds: vec![], ..self.clone() };
+        self.choice_seeds.iter().map(|&seed| Request { seed, ..one.clone() }).collect()
     }
 
     pub fn is_chat(&self) -> bool {
@@ -309,6 +375,14 @@ impl Request {
             d.insert("think_moe_top_k".into(), Value::Int(k));
             d.insert("think_moe_alpha_norm".into(), Value::Bool(self.think_moe_alpha_norm));
         }
+        if !self.choice_seeds.is_empty() {
+            let seeds = self.choice_seeds.iter().map(|&seed| crate::pyval::IntoValue::into_value(seed)).collect();
+            d.insert("choice_seeds".into(), Value::List(seeds));
+        }
+        if !self.cache_breakpoints.is_empty() {
+            let bps = self.cache_breakpoints.iter().map(CacheBreakpoint::to_value).collect();
+            d.insert("cache_breakpoints".into(), Value::List(bps));
+        }
         Value::Dict(d)
     }
 
@@ -406,6 +480,22 @@ impl Request {
                 "think_moe_alpha_norm" => r.think_moe_alpha_norm = boolean()?,
                 "supplied_output_sampling" => r.supplied_output_sampling = boolean()?,
                 "in_thinking" => r.in_thinking = if v.is_null() { None } else { Some(boolean()?) },
+                "choice_seeds" => {
+                    r.choice_seeds = list()?
+                        .iter()
+                        .map(|seed| match seed {
+                            Value::Int(i) => u64::try_from(*i).map_err(|_| bad()),
+                            Value::Big(b) => b.parse().map_err(|_| bad()),
+                            _ => Err(bad()),
+                        })
+                        .collect::<Result<_, _>>()?
+                }
+                "cache_breakpoints" => {
+                    r.cache_breakpoints = list()?
+                        .iter()
+                        .map(CacheBreakpoint::from_value)
+                        .collect::<Result<_, _>>()?
+                }
                 other => return Err(format!("Request has no field {other}")),
             }
         }

@@ -829,6 +829,125 @@ static void CheckIdleContraction(double seconds, bool cache) {
   pool.CheckInvariants();
 }
 
+// #297: with an age limit, one tick releases every segment that only expired cold pages keep.
+static void CheckColdMaxIdle(double limit) {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 2, 1, 3, 4);
+  auto opts = Opts(2, 1, 1, 3);
+  opts.idle_shrink_seconds = 45.0;
+  opts.cold_max_idle_seconds = limit;
+  Dsv41PagedKvManager mgr(tiny, storage, opts);
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  auto prefix = Seq(128, 22);
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(192, 11), kNoImages, false, "auto", false).admitted);
+  const auto r = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", prefix, kNoImages, false, "auto", true);
+  CHECK(r.admitted);
+  mgr.MarkWrittenTokens(2, 128);
+  mgr.CanonicalizeCompletedBlocks(1, 2, 2);
+  CHECK(mgr.CaptureCheckpoint(1, 2, r.effective_tenant, prefix, kNoImages, Coherent(128), false));
+  mgr.ReleaseSequence(1, 2, true);
+  mgr.ReleaseSequence(0, 1, false);
+  const auto& pool = mgr.Pool();
+  CHECK(pool.AllocatedSegments() == 3);
+  CHECK(pool.Counts().cold_cached_pages == 2u);
+  CHECK(pool.SegmentSnapshots().back().pages_cold == 1u);
+  mgr.TickMaintenance();
+  mgr.AdvanceTimeForTest(std::chrono::seconds(590));
+  mgr.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
+  // A hit restarts the age.
+  prefix.push_back(42);
+  const auto hit = mgr.OpenSequence(1, 3, 3, kLocalTenant, "", prefix, kNoImages, false, "auto", true);
+  CHECK(hit.admitted && hit.matched_tokens == 128);
+  mgr.ReleaseSequence(1, 3, true);
+  mgr.AdvanceTimeForTest(std::chrono::seconds(2));
+  mgr.TickMaintenance();
+  mgr.AdvanceTimeForTest(std::chrono::seconds(590));
+  mgr.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == 3 && pool.Stats().cold_evictions == 0);
+  mgr.AdvanceTimeForTest(std::chrono::seconds(20));
+  mgr.TickMaintenance();
+  CHECK(pool.AllocatedSegments() == (limit > 0.0 ? 1u : 3u));
+  CHECK(pool.Stats().idle_shrink_evicted_pages == (limit > 0.0 ? 2u : 0u));
+  CHECK(pool.Stats().pressure_shrink_evicted_pages == 0);
+  pool.CheckInvariants();
+}
+
+// #297: a release evicts cold tail pages at normal headroom and keeps the active page.
+static void TestReleaseSegments() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 2, 1, 3, 4);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(2, 1, 1, 3));
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(256, 11), kNoImages, false, "auto", false).admitted);
+  mgr.MarkWrittenTokens(1, 256);
+  mgr.CanonicalizeCompletedBlocks(0, 1, 4);
+  mgr.ReleaseSequence(0, 1, true);
+  CHECK(mgr.OpenSequence(1, 2, 2, kLocalTenant, "", Seq(1, 91), kNoImages, false, "auto", false).admitted);
+  const auto& pool = mgr.Pool();
+  CHECK(pool.AllocatedSegments() == 3 && pool.Counts().cold_cached_pages == 4);
+  const std::string json = mgr.ReleaseSegmentsJson(0);
+  CHECK(pool.AllocatedSegments() == 1);
+  CHECK(pool.Counts().active_unique_pages == 1);
+  CHECK(json.find(R"("target_segments":1,"allocated_segments":1,"min_segments":1,"released_segments":2)") !=
+        std::string::npos);
+  mgr.ReleaseSequence(1, 2, false);
+  pool.CheckInvariants();
+}
+
+// #297: a tail segment that already waits for disk writes counts as the one released segment.
+static void TestReleaseFinalizesPendingSpillOnce() {
+  const auto tiny = MakeTinyConfig();
+  const fs::path dir = fs::current_path() / ("dsv41-release-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  {
+    FakePagedStorage storage(tiny, false, 2, 1, 3, 4);
+    auto opts = Opts(2, 1, 1, 3);
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = 1;
+    opts.state_disk_write_gib_per_day = 10;
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(45.0);
+    mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+    CHECK(mgr.OpenSequence(0, 1, 1, kLocalTenant, "", Seq(384, 11), kNoImages, false, "auto", false).admitted);
+    mgr.MarkWrittenTokens(1, 384);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 6);
+    // Hold async spill writes so ReleaseSequence -> ShrinkTailSegmentNow deterministically leaves
+    // the retiring tail segment waiting on pending disk writes (no race with fast worker completion).
+    mgr.SpillStore()->SetWorkerPausedForTest(true);
+    mgr.ReleaseSequence(0, 1, true);
+    CHECK(mgr.Pool().AllocatedSegments() == 3);
+    (void)mgr.ShrinkTailSegmentNow(/*allow_spill_cold=*/true);
+    CHECK(mgr.Pool().HasRetiringSegment());
+    mgr.SpillStore()->SetWorkerPausedForTest(false);
+    mgr.SpillStore()->Flush();  // The writes are complete, but the controller did not collect them.
+    const std::string json = mgr.ReleaseSegmentsJson(2);
+    CHECK(mgr.Pool().AllocatedSegments() == 2);
+    CHECK(json.find(R"("released_segments":1)") != std::string::npos);
+    mgr.Pool().CheckInvariants();
+  }
+  fs::remove_all(dir);
+}
+
+// #297: a release drops the off-grid checkpoints of the pages that it evicts.
+static void TestReleasePrunesOffGridCheckpoints() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 2, 1, 3, 4);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(2, 1, 1, 3));
+  mgr.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  const auto prompt = Seq(330, 11);
+  const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", prompt, kNoImages, false, "auto", true);
+  CHECK(r.admitted);
+  mgr.MarkWrittenTokens(1, 330);
+  mgr.CanonicalizeCompletedBlocks(0, 1, 5);
+  CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, prompt, kNoImages, Coherent(330), false));
+  mgr.ReleaseSequence(0, 1, true);
+  CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+  (void)mgr.ReleaseSegmentsJson(0);
+  CHECK(mgr.Pool().AllocatedSegments() == 1);
+  CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+}
+
 static void TestIdleShrinkHighUsageThreshold() {
   // 3 segments of 4 pages: the shrink cap and the high-usage threshold are both (3 - 1) * 4 / 2 = 4 pages.
   const auto tiny = MakeTinyConfig();
@@ -1297,6 +1416,9 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
     CHECK(rejected);
   };
   expect_serve_rejected({"--kv-idle-shrink-seconds", "nan"});
+  expect_serve_rejected({"--kv-cold-max-idle-seconds", "nan"});
+  // The age limit needs idle contraction.
+  expect_serve_rejected({"--kv-idle-shrink-seconds", "0", "--kv-cold-max-idle-seconds", "600"});
   // Reject --kv-min-segments > --kv-max-segments.
   expect_serve_rejected({"--kv-pages-per-segment", "4", "--kv-min-segments", "4", "--kv-max-segments", "2"});
   expect_serve_rejected({"--kv-min-segments", "4", "--kv-max-segments", "2"});
@@ -1310,7 +1432,7 @@ static void TestM2_PoolCliValidationAndStartupHeadroom() {
     ServeConfig sc_ok;
     sc_ok.checkpoint = cfg_dir.string();
     sc_ok.args = {"--ctx", "128", "--streams", "1", "--kv-min-segments", "1", "--kv-max-segments", "4",
-                  "--kv-idle-shrink-seconds", "0"};
+                  "--kv-idle-shrink-seconds", "0.5", "--kv-cold-max-idle-seconds", "600"};
     DeepseekV41HostServe srv_ok(sc_ok, [](std::string_view) {});
     (void)srv_ok.Command(R"({"op":"shutdown"})");
     CHECK(srv_ok.Finish() == 0);
@@ -2530,7 +2652,310 @@ static void TestPartialTailsAfterSpill() {
   fs::remove_all(dir);
 }
 
+// DSV41-02: a DSpark request finds a better checkpoint on disk than the resident one, but the host budget refuses it.
+// The resident checkpoint must stay in the store: the old code reused its ID, so StoreCheckpoint erased it first.
+static void TestRefusedDiskCheckpointKeepsResident() {
+  auto tiny = MakeTinyConfig();
+  tiny.compress_ratios = {0, 0, 1, 1, 1, 1};  // a 63-row tail is then larger than two checkpoints
+  const auto dir = fs::temp_directory_path() / ("dsv41-refused-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  {
+    FakePagedStorage storage(tiny, false, 16, 1, 1, 4);
+    auto opts = Opts(16, 1, 1, 1, /*mtp=*/true);
+    opts.state_dir = dir.string();
+    opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
+    opts.cache_budget_bytes = 1;  // the floor: four stored checkpoints
+    Dsv41PagedKvManager mgr(tiny, storage, opts);
+    mgr.SetNvmeTempOverrideForTest(40);
+    const auto ids = Seq(128, 55);
+    const auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", ids, kNoImages, true, "auto", false);
+    CHECK(r.admitted);
+    mgr.MarkWrittenTokens(1, 128);
+    mgr.CanonicalizeCompletedBlocks(0, 1, 2);
+    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, ids, kNoImages, Coherent(128, false), false));
+    CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, std::span(ids).first(127), kNoImages, Coherent(127, true), false));
+    CHECK(mgr.CheckpointStoreSizeForTest() == 1u && mgr.OffGridCheckpointCountForTest() == 1u);
+    const size_t stored = mgr.StoredCheckpointBytes();
+    CHECK(mgr.HostCheckpointBytesForTest() + stored > 4 * stored);
+    std::vector<uint8_t> disk(stored, 0x33);
+    disk.back() = 1;  // the DSpark window is valid
+    mgr.SpillStore()->EnqueueGdpSpill(spill_test::BlockKey(ids, 2), disk, {});
+    mgr.FlushSpills();
+
+    auto longer = ids;
+    longer.push_back(99);
+    CHECK(mgr.PeekMatchTokens(kLocalTenant, "", longer, kNoImages, /*need_mtp=*/false) == 128u);
+    const auto hit = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", longer, kNoImages, /*need_mtp=*/true, "auto", true);
+    CHECK(hit.admitted && hit.matched_tokens == 127u && hit.matched_mtp_valid);
+    CHECK(mgr.CheckpointStoreSizeForTest() == 1u);
+    CHECK(mgr.PeekMatchTokens(kLocalTenant, "", longer, kNoImages, /*need_mtp=*/false) == 128u);
+    mgr.ReleaseSequence(1, 2, false);
+    mgr.ReleaseSequence(0, 1, false);
+    mgr.Pool().CheckInvariants();
+  }
+  fs::remove_all(dir);
+}
+
+// DSV41-07: pages under a disk checkpoint without a DSpark window are useless to a DSpark request with a short suffix, so
+// they are not read. A page chain is read up to the last checkpoint that the request can use.
+static void TestDiskPlanSkipsCheckpointWithoutMtpWindow() {
+  const auto tiny = MakeTinyConfig();
+  const auto dir = fs::temp_directory_path() / ("dsv41-mtp-plan-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  struct Case {
+    const char* name;
+    int first, second;  // checkpoint of block 1 and 2: -1 none, 0 no window, 1 window
+    size_t prompt;
+    bool need_mtp;
+    size_t match, pages_read;
+  };
+  const Case cases[] = {
+      {"no-window", -1, 0, 129, true, 0, 0},      {"window", -1, 1, 129, true, 128, 2},
+      {"plain-request", -1, 0, 129, false, 128, 2}, {"long-suffix", -1, 0, 134, true, 128, 2},
+      {"short-suffix", -1, 0, 133, true, 0, 0},   {"window-below", 1, 0, 129, true, 64, 1},
+      {"no-window-below", 0, 0, 129, true, 64, 1},
+  };
+  for (const auto& c : cases) {
+    auto opts = Opts(4, 2, 2, 2, /*mtp=*/true);
+    opts.state_dir = (dir / c.name).string();
+    opts.state_disk_gib = opts.state_disk_write_gib_per_day = 1;
+    const auto ids = Seq(int(c.prompt), 7);
+    for (bool restart : {false, true}) {  // the second manager reads the flag back from the files
+      FakePagedStorage storage(tiny, false, 4, 2, 2, 4);
+      Dsv41PagedKvManager mgr(tiny, storage, opts);
+      auto& store = *mgr.SpillStore();
+      if (!restart) {
+        for (int b = 0; b < 2; ++b) {
+          const auto key = spill_test::BlockKey(ids, size_t(b) + 1);
+          store.EnqueueSpill(b, key, std::vector<uint8_t>(storage.geom.page_payload_bytes, 0x57));
+          const int window = b == 0 ? c.first : c.second;
+          if (window < 0) continue;
+          std::vector<uint8_t> ckpt(mgr.StoredCheckpointBytes(), 0x44);
+          ckpt.back() = uint8_t(window);
+          store.EnqueueGdpSpill(key, std::move(ckpt), {});
+        }
+        store.Flush();
+        (void)store.DrainCompleted();
+      }
+      const auto hit = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", ids, kNoImages, c.need_mtp, "auto", true);
+      const bool ok = hit.admitted && hit.matched_tokens == c.match && store.PagesReloadedTotal() == c.pages_read;
+      if (!ok) {
+        std::fprintf(stderr, "case %s restart=%d: matched=%zu pages_read=%llu\n", c.name, int(restart), hit.matched_tokens,
+                     static_cast<unsigned long long>(store.PagesReloadedTotal()));
+      }
+      CHECK(ok);
+      mgr.ReleaseSequence(0, 1, false);
+      mgr.Pool().CheckInvariants();
+    }
+  }
+  fs::remove_all(dir);
+}
+
+// DSV41-07: the window flag follows the file through promotion on reload, demotion at the protected cap, overwrite,
+// eviction and a restart scan, in any order.
+static void TestDiskMtpFlagFollowsTheFile() {
+  using Store = crucible::nemochonk::KvPageSpillStore;
+  const auto dir = fs::temp_directory_path() / ("dsv41-mtp-flag-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  constexpr size_t kPayload = 64, kKeys = 9;
+  crucible::nemochonk::SpillStoreConfig cfg;
+  cfg.state_dir = dir.string();
+  cfg.page_payload_bytes = kPayload;
+  cfg.max_disk_bytes = 6 * (144 + kPayload + 32);  // six files, so three protected ones
+  cfg.checkpoint_mtp_valid = [](const std::vector<uint8_t>& p) { return (p.back() & 1u) != 0; };
+  cfg.log = [](const std::string&) {};
+  std::vector<PageKey> keys;
+  const auto ids = Seq(int(kKeys * kKvPageTokens), 3);
+  for (size_t k = 0; k < kKeys; ++k) keys.push_back(spill_test::BlockKey(ids, k + 1));
+  std::vector<bool> window(kKeys, false);
+  std::mt19937 rng(0xd507);
+  auto store = std::make_unique<Store>(cfg);
+  size_t present_windows = 0, reloads = 0;
+  for (int step = 0; step < 600; ++step) {
+    const size_t k = rng() % kKeys;
+    const unsigned op = rng() % 16;
+    if (op < 7) {
+      window[k] = rng() % 2;
+      std::vector<uint8_t> payload(kPayload, uint8_t(step));
+      payload.back() = uint8_t(window[k]);
+      store->EnqueueGdpSpill(keys[k], std::move(payload), {}, 0, /*is_protected=*/rng() % 2);
+      store->Flush();
+      CHECK(store->HasGdpCheckpoint(keys[k], window[k]));
+    } else if (op < 15) {
+      std::vector<uint8_t> out;
+      if (store->TryReloadGdpCheckpoint(keys[k], out, kPayload)) {
+        ++reloads;
+        CHECK((out.back() & 1u) == unsigned(window[k]));
+      }
+    } else {
+      store.reset();
+      store = std::make_unique<Store>(cfg);
+    }
+    for (size_t i = 0; i < kKeys; ++i) {
+      const bool on_disk = store->HasGdpCheckpoint(keys[i]);
+      CHECK(store->HasGdpCheckpoint(keys[i], /*require_mtp=*/true) == (on_disk && window[i]));
+      present_windows += on_disk && window[i];
+    }
+  }
+  CHECK(present_windows > 100 && reloads > 50);  // the walk reached the states that it checks
+  store.reset();
+  fs::remove_all(dir);
+}
+
+// DSV41-03: the spill folder key changes with the bytes of tokenizer.json. The old key hashed a map that was always empty.
+static void TestSpillIdentityFollowsTokenizer() {
+  const auto dir = fs::temp_directory_path() / ("dsv41-identity-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const auto write = [&](const char* text) { std::ofstream(dir / "tokenizer.json") << text; };
+  const std::string none = Dsv41SpillIdentity(dir.string(), 40, true);
+  write(R"({"model":{"vocab":{"a":0,"b":1}}})");
+  const std::string first = Dsv41SpillIdentity(dir.string(), 40, true);
+  CHECK(first == Dsv41SpillIdentity(dir.string(), 40, true));
+  write(R"({"model":{"vocab":{"a":1,"b":0}}})");
+  const std::string second = Dsv41SpillIdentity(dir.string(), 40, true);
+  CHECK(none != first && first != second && none != second);
+  CHECK(second != Dsv41SpillIdentity(dir.string(), 39, true) && second != Dsv41SpillIdentity(dir.string(), 40, false));
+  fs::remove_all(dir);
+}
+
+static void TestPrefillCheckpointsBreakpointsPeriodicAndOrphanRelease() {
+  // 1. Dsv41ChunkCapturePoints merges cache_breakpoints + periodic_interval on 64-token grid,
+  //    clamps out of image spans, and suppresses mid-prefill cuts under exact_mode / bypass.
+  const std::vector<int> bps{150, 390};
+  const auto pts = Dsv41ChunkCapturePoints(0, 500, 500, 0, 0, bps, 256, {}, false, "auto");
+  CHECK(pts.size() == 4u && pts[0].pos == 128u && pts[1].pos == 256u && pts[2].pos == 384u && pts[3].pos == 500u);
+
+  const std::vector<ImageSpanDesc> imgs{{250, 270, 64, 64, {}}};
+  const std::vector<int> img_bp{260};
+  const auto img_pts = Dsv41ChunkCapturePoints(0, 320, 320, 0, 0, img_bp, 0, imgs, false, "auto");
+  CHECK(img_pts.size() == 2u && img_pts[0].pos == 192u && img_pts[1].pos == 320u);
+
+  // H2: exact_mode must suppress shared_prefix, cache_prefix, cache_breakpoints, and periodic cuts.
+  const auto exact_pts = Dsv41ChunkCapturePoints(0, 500, 500, 128, 256, bps, 128, {}, true, "auto");
+  CHECK(exact_pts.size() == 1u && exact_pts[0].pos == 500u);
+
+  const auto bypass_pts = Dsv41ChunkCapturePoints(0, 500, 500, 256, 256, bps, 128, {}, false, "bypass");
+  CHECK(bypass_pts.empty());
+
+  // 2. Orphaned off-grid checkpoint pruning on ReleaseSequence(..., keep_in_cache=false) with 0 cold_evictions.
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 8, 1, 1, 2);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(8, 1, 1, 2));
+  const auto ids = Seq(100, 17);
+  auto r = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", ids, kNoImages, false, "auto", false);
+  CHECK(r.admitted);
+  mgr.MarkWrittenTokens(1, ids.size());
+  mgr.CanonicalizeCompletedBlocks(0, 1, 1);
+  CHECK(mgr.CaptureCheckpoint(0, 1, r.effective_tenant, ids, kNoImages, Coherent(ids.size()), false));
+  CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
+  const uint64_t evictions_before = mgr.Pool().Stats().cold_evictions;
+  mgr.ReleaseSequence(0, 1, /*keep_in_cache=*/false);
+  CHECK(mgr.Pool().Stats().cold_evictions == evictions_before);
+  CHECK(mgr.OffGridCheckpointCountForTest() == 0u);
+  CHECK(mgr.HostCheckpointBytesForTest() == 0u);
+
+  // 3. DeepseekV41HostServe CLI + wire validation for --prefill-checkpoint-interval and cache_breakpoints.
+  const fs::path cfg_dir = WriteTinyServeConfig("ckpt");
+  for (const char* bad : {"-64", "65", "1048577"}) {
+    ServeConfig sc{cfg_dir.string(), {"--ctx", "128", "--streams", "1", "--prefill-checkpoint-interval", bad}};
+    bool rejected = false;
+    try { DeepseekV41HostServe srv(sc, [](std::string_view) {}); }
+    catch (const ServeEnded& e) { rejected = (e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && e.ExitStatus() == 2); }
+    CHECK(rejected);
+  }
+  setenv("CRUCIBLE_EXACT", "1", 1);
+  {
+    ServeConfig sc{cfg_dir.string(), {"--ctx", "128", "--streams", "1", "--prefill-checkpoint-interval", "64"}};
+    bool rejected = false;
+    try { DeepseekV41HostServe srv(sc, [](std::string_view) {}); }
+    catch (const ServeEnded& e) { rejected = (e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && e.ExitStatus() == 2); }
+    CHECK(rejected);
+  }
+  unsetenv("CRUCIBLE_EXACT");
+  // M2: non-paged DeepseekV41HostServe rejects positive --prefill-checkpoint-interval.
+  {
+    ServeConfig sc{cfg_dir.string(), {"--ctx", "128", "--streams", "1", "--prefill-checkpoint-interval", "64"}};
+    bool rejected = false;
+    try { DeepseekV41HostServe srv(sc, [](std::string_view) {}); }
+    catch (const ServeEnded& e) { rejected = (e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && e.ExitStatus() == 2); }
+    CHECK(rejected);
+  }
+  // Paged DeepseekV41HostServe accepts positive --prefill-checkpoint-interval, advertises cache_breakpoints, and validates wire arrays.
+  {
+    struct PagedMockSession final : DeepseekV41Session {
+      SessionConfig sc;
+      std::vector<int> last_bps;
+      explicit PagedMockSession(const SessionConfig& s) : sc(s) {}
+      SessionInfo Info() const override { return SessionInfo{sc.slots, 128, 64}; }
+      bool Poisoned() const override { return false; }
+      bool UsesUnifiedKv() const noexcept override { return true; }
+      Events Open(uint64_t id, const OpenRequest& r) override { return OpenWithImages(id, r, {}); }
+      Events OpenWithImages(uint64_t id, const OpenRequest& r,
+                            std::vector<crucible::deepseekv41::Dsv41ImageInput>) override {
+        last_bps = r.cache_breakpoints;
+        Event ev;
+        ev.kind = CRUCIBLE_EVENT_OPENED;
+        ev.request_id = id;
+        ev.slot_generation = id;
+        ev.slot_context = r.slot_context;
+        return {ev};
+      }
+      Events PrefillChunk(uint64_t, size_t&) override { return {}; }
+      Events Step(const std::vector<uint64_t>&) override { return {}; }
+      Events VerifyStep(const std::vector<uint64_t>&) override { return {}; }
+      Events SpecStep(uint64_t) override { return {}; }
+      void Settle() override {}
+      void Close(uint64_t) override {}
+      void SetEngramTokenMap(std::vector<int>) override {}
+    };
+    struct PagedMockEngine final : EngineBackend {
+      SessionConfig* out_sc = nullptr;
+      PagedMockSession* last = nullptr;
+      EngineInfo Info() const override { return EngineInfo{128, 128, 64, 2, 2, 64, false, false}; }
+      std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& s) override {
+        *out_sc = s;
+        auto ptr = std::make_unique<PagedMockSession>(s);
+        last = ptr.get();
+        return ptr;
+      }
+      void CopyLogits(int, int, float*) override {}
+      int LogitRows() const override { return 0; }
+    };
+    SessionConfig sc_got;
+    PagedMockEngine* eng_ptr = nullptr;
+    std::vector<std::string> lines;
+    ServeConfig sc{cfg_dir.string(), {"--ctx", "128", "--streams", "1", "--prefill-checkpoint-interval", "64"}};
+    DeepseekV41HostServe srv(
+        sc, [&](std::string_view l) { lines.emplace_back(l); },
+        [&](const LoadConfig&, bool) {
+          auto e = std::make_unique<PagedMockEngine>();
+          e->out_sc = &sc_got;
+          eng_ptr = e.get();
+          return e;
+        });
+    CHECK(sc_got.prefill_checkpoint_interval == 64);
+    CHECK(!lines.empty() && lines[0].find(R"("cache_breakpoints":true)") != std::string::npos);
+    lines.clear();
+    srv.Command(R"({"op":"open","request_id":1,"request":{"ids":[1,2,3],"max_tokens":1,"cache_breakpoints":[0,2,3]}})");
+    CHECK(!lines.empty() && lines[0].find(R"("event":"opened")") != std::string::npos);
+    CHECK((eng_ptr->last->last_bps == std::vector<int>{0, 2, 3}));
+    srv.Command(R"({"op":"close","request_id":1})");
+    lines.clear();
+    srv.Command(R"({"op":"open","request_id":2,"request":{"ids":[1,2],"max_tokens":1,"cache_breakpoints":[3]}})");
+    CHECK(!lines.empty() && lines[0].find(R"("event":"error")") != std::string::npos &&
+          lines[0].find(R"("recoverable":true)") != std::string::npos);
+    (void)srv.Command(R"({"op":"shutdown"})");
+    CHECK(srv.Finish() == 0);
+  }
+  fs::remove_all(cfg_dir);
+}
+
 int main() {
+  TestRefusedDiskCheckpointKeepsResident();
+  TestDiskPlanSkipsCheckpointWithoutMtpWindow();
+  TestDiskMtpFlagFollowsTheFile();
+  TestSpillIdentityFollowsTokenizer();
   TestPartialDiskSnapshot();
   TestPartialTailsAfterSpill();
   test_util::TestPagedKeyReads();
@@ -2550,7 +2975,12 @@ int main() {
   CheckIdleContraction(45.0, false);
   CheckIdleContraction(0.0, false);
   CheckIdleContraction(0.0, true);
+  CheckColdMaxIdle(600.0);
+  CheckColdMaxIdle(0.0);
   TestIdleShrinkHighUsageThreshold();
+  TestReleaseSegments();
+  TestReleaseFinalizesPendingSpillOnce();
+  TestReleasePrunesOffGridCheckpoints();
   TestCommitNeverWritesIntoSharedPage();
   TestSessionPoolPlan();
   TestH1_RoutedThinkingDoesNotCanonicalizeDecodeBlocks();
@@ -2572,6 +3002,7 @@ int main() {
   TestPrivateRefreshReplacesKeyedCheckpoint();
   TestPrivateCheckpointKeyUpgrade();
   TestPeriodicDecodeCheckpointPolicyAndManager();
+  TestPrefillCheckpointsBreakpointsPeriodicAndOrphanRelease();
   if (g_failures) {
     std::fprintf(stderr, "deepseekv41_unified_kv_test: %d failures\n", g_failures);
     return 1;

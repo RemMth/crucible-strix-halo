@@ -520,6 +520,12 @@ static void TestSplitDecode(int k, hipStream_t stream) {
       poison();
       const auto result = exact(striped);
       CHECK(std::memcmp(native.data(), result.data(), native.size() * sizeof(float)) == 0);
+      for (const auto* table : {experts, striped}) {
+        poison();
+        gpu_detail::LaunchMoeExactForK(K, table, ids, slots, xa, xb, width, cols, down, pa, pb, stream);
+        const auto coalesced = parts(1);
+        CHECK(std::memcmp(native.data(), coalesced.data(), native.size() * sizeof(float)) == 0);
+      }
       const dim3 grid(cols / 128, (down ? 1 : 2) * splits, slots);
       auto r1 = [&](const Dsv41DeviceExpert* weights) {
         hipLaunchKernelGGL(Dsv41MoeFastGemvR1Kernel<K>, grid, dim3(256), 0, stream, weights, ids, slots,
@@ -626,7 +632,8 @@ static void TestVerifyExperts(const Dsv41DeviceLinear& lin, const Dsv41DeviceLin
     auto* input = a.UploadVector(src);
     auto* repeated = a.UploadVector(expanded);
     HIP_OK(hipMemsetAsync(ws.moe_exp_out, 0xff, bytes, stream));
-    gpu_detail::RunVerifyMoe({lin.exl3_k, lin.exl3_k}, experts, slots, ranks, width, width, 2.0f, input, ws, stream);
+    gpu_detail::RunVerifyMoe({lin.exl3_k, lin.exl3_k}, experts, slots, ranks, width, width, 2.0f, input, ws, stream,
+                             /*split=*/slots == ranks);
     gpu_detail::RunDeviceLinear(lin, repeated, slots, true, true, ws.exl3_xh_a, parts, gate, stream);
     hipLaunchKernelGGL(Dsv41SwigluClampedKernel, dim3(1, slots), dim3(256), 0, stream, gate, gate,
                        ws.moe_topk_w, slots, width, 2.0f, 1, act);
@@ -753,7 +760,38 @@ static void CheckBasis(const Dsv41DeviceLinear& lin, const std::vector<uint32_t>
   }
 }
 
+// Run the reference separately so its barriers cannot hide a race between consecutive scores.
+constexpr int kAttentionKeys = 641;
+__global__ void CheckAttentionSums(const float* inputs, unsigned* errors) {
+  __shared__ float scratch[8];
+  __shared__ float reference[kAttentionKeys];
+  for (int i = 0; i < kAttentionKeys; ++i) {
+    const float ref = Dsv41BlockSum256(inputs[i * 256 + threadIdx.x], scratch);
+    if (threadIdx.x == 0) reference[i] = ref;
+  }
+  __syncthreads();
+  for (int i = 0; i < kAttentionKeys; ++i) {
+    const float sum = Dsv41AttentionSum256(inputs[i * 256 + threadIdx.x], scratch);
+    if (__float_as_uint(sum) != __float_as_uint(reference[i])) atomicAdd(errors, 1u);
+  }
+}
+
+static void TestAttentionSums(hipStream_t stream) {
+  std::mt19937 rng(1214);
+  std::vector<float> inputs(kAttentionKeys * 256);
+  for (float& v : inputs) v = std::ldexp(std::uniform_real_distribution<float>(-1, 1)(rng), int(rng() % 40) - 20);
+  Dsv41DeviceArena arena(2u << 20);
+  auto* data = arena.UploadVector(inputs);
+  auto* errors = arena.UploadVector(std::vector<unsigned>{0});
+  hipLaunchKernelGGL(CheckAttentionSums, dim3(1), dim3(256), 0, stream, data, errors);
+  gpu_detail::CheckLaunch("CheckAttentionSums");
+  unsigned count = 0;
+  HIP_OK(hipMemcpyWithStream(&count, errors, sizeof(count), hipMemcpyDeviceToHost, stream));
+  CHECK(count == 0);
+}
+
 static void TestOperatorKernels(hipStream_t stream) {
+  TestAttentionSums(stream);
   TestByteIndexer(stream);
   TestRouterPrefill(stream);
   TestHcPrefill(stream);
@@ -1845,8 +1883,9 @@ static std::vector<float> RoutedOutput(const Dsv41DeviceExpert* device, const st
     if (!native) continue;
     // Use a separate projection at each stage, with the same dot instruction and reduction order.
     const auto& ex = *native;
+    const bool gemv = exact || rows <= 8 || Dsv41UseWideMoe(exact, widths.Fast(), rows, 1);
     auto apply = [&](const Dsv41DeviceLinear& lin, const float* src, float* dst) {
-      gpu_detail::RunDeviceLinear(lin, src, rows, true, exact || rows <= 8, ws.exl3_xh_a, ws.exl3_part_a, dst, stream);
+      gpu_detail::RunDeviceLinear(lin, src, rows, true, gemv, ws.exl3_xh_a, ws.exl3_part_a, dst, stream);
     };
     apply(ex.w1, x, a);
     apply(ex.w3, x, b);
@@ -1898,7 +1937,7 @@ static std::vector<float> HostRoutes(const HostExpert& h, const std::vector<floa
   const auto w1 = decode(h.w1), w3 = decode(h.w3), w2 = decode(h.w2);
   std::vector<float> out;
   for (int rows : {1, 2, 3, 4, 5, 6, 9, 65}) {
-    const bool wmma = !exact && rows > 8;
+    const bool wmma = !exact && rows > 8 && !Dsv41UseWideMoe(exact, true, rows, 1);
     auto apply = [&](const HostLinear& m, const std::vector<float>& weights, const float* src, float* dst) {
       if (serial) return m.ApplyRow(src, dst, true);
       test_util::Gfx11Projection(weights, m.in_scale_f16.data(), m.out_scale_f16.data(), src, dst, 128, wmma);
@@ -2022,7 +2061,8 @@ static void TestFullModelParity(const fs::path& ckpt_dir, const char* label, boo
       };
       const auto full = run(0);
       // The compact route must not write a second row of expert slots.
-      const size_t bytes = dl.all_experts_exl3 && rows > 8 ? sizeof(uint16_t) : sizeof(float);
+      const bool wide = Dsv41UseWideMoe(false, dl.moe_widths.Fast(), rows, g.n_routed_experts);
+      const size_t bytes = dl.all_experts_exl3 && rows > 8 && !wide ? sizeof(uint16_t) : sizeof(float);
       auto* guard = reinterpret_cast<uint8_t*>(ws.moe_exp_out) + g.num_experts_per_tok * g.hidden_size * bytes;
       HIP_OK(hipMemsetAsync(guard, 0xff, sizeof(uint32_t), stream));
       const auto last = run(rows - 1);
@@ -2521,6 +2561,7 @@ static void TestMoeHighGridYBounds(hipStream_t stream) {
 }
 
 int main() {
+  crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const bool exact_mode = crucible::NumericsExact();
   std::printf("test_deepseekv41_gpu_parity: starting (exact_mode=%d)\n", exact_mode ? 1 : 0);
 

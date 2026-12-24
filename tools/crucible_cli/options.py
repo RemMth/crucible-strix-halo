@@ -1,6 +1,7 @@
 """The optional parts of ./crucible setup, each with its measured trade-off (all options in one place).
 
 Every number in a text here is a measured row of the public guide that the text names. No new claim goes here."""
+from . import sidecars
 
 # --ngram16: docs/NGRAM16.md (sizes: tools/ngram16/fetch.py; rows: the guide's table, the 4.05 pack, 5 A/B pairs).
 NGRAM16_FOLDER = "ngram16"                       # inside the models folder
@@ -9,19 +10,14 @@ NGRAM16_BYTES = 102_400_496_832
 NGRAM16_SHA256 = "71205584be130551594a3e1f43949f47c576a3cc65486f1e51f4e7ba45fa42be"
 NGRAM16_PEAK_GB = 207                            # the 104.3 GB download and the 102.4 GB file, before the download is deleted
 NGRAM16_ROWS = (
-    "KL against the BF16 reference: 5.7% lower (95% interval 1.2 to 9.9%)",
-    "4 streams at 32K, decode: 1.3% slower",
-    "code with speculation: 2.2% faster",
-    "serial decode: flat (0.1% lower); cold 32K prefill: flat (0.4% higher)",
+    "4.05 pack (5 A/B pairs): KL 5.7% lower (95% CI 1.2 to 9.9%);",
+    "4-stream 32K decode 1.3% slower; code with speculation 2.2% faster;",
+    "serial decode (-0.1%) and 32K prefill (+0.4%) flat.",
 )
 NGRAM16_TEXT = (
-    "16-bit n-gram table (optional; default no). Setup downloads 104.3 GB of the original Qwen/Qwen3.8-Flash-Next "
-    "weights (33 files, each checked by sha256) and builds a 102.4 GB file next to the pack. The disk needs about "
-    f"{NGRAM16_PEAK_GB} GB at the peak and 102.4 GB after the build (setup deletes the download). The build took 26 minutes "
-    "on our machine. The engine then reads the rows of this file from the SSD during decode.\n"
-    "Measured on the 4.05 pack (docs/NGRAM16.md, the same binary, 5 A/B pairs for the speed rows):\n"
-    + "".join(f"  - {row}\n" for row in NGRAM16_ROWS)
-    + "Not measured: the 3.05 pack, and the speed with the setup defaults (4 sessions of 262,144 tokens, drafts on)."
+    "16-bit n-gram table (optional, default no; docs/NGRAM16.md):\n"
+    f"  104.3 GB download -> 102.4 GB SSD file ({NGRAM16_PEAK_GB} GB peak, ~26 min, SHA-256).\n"
+    + "\n".join(f"  {row}" for row in NGRAM16_ROWS)
 )
 NGRAM16_QUESTION = "Build the 16-bit n-gram table now? (y/N)"
 
@@ -29,10 +25,12 @@ NGRAM16_QUESTION = "Build the 16-bit n-gram table now? (y/N)"
 ABL_REPO = "andrevp/Qwen3.8-Flash-Next-exl3-3.05bpw-heretic"
 ABL_REVISION = "da2b870f01da36c6601557bc386d0d45c51b36fc"
 ABL_FILE = "abliteration.safetensors"
+ABL_BYTES = 745_632
 ABL_LICENSE = "Qwen Community License 1.0"
 # The LICENSE file at ABL_REVISION. Condition 1 of the license: the notice goes with every copy, so setup keeps it next to
 # the sidecar and next to the 4.05 copy.
 ABL_LICENSE_FILE = "LICENSE"
+ABL_LICENSE_BYTES = 3235
 ABL_LICENSE_SHA256 = "a0dc422560841fd68e06d974907f8b4c709bca44a67daad2b528437bdf676c08"
 ABL_SOURCE_FOLDER = "andrevp-heretic-da2b870"
 ABL_405_FOLDER = "andrevp-heretic-405"
@@ -43,24 +41,77 @@ ABL_SHA256 = {
     "3.05": "05f77ae18082de58b31fb645f52ec5689dce22820add8bb81439e06f01998e5f",
     "4.05": "1bb0d4132a5798d2a7da7820b65af1e5d37e39a0cf5726f1986be924f2678baa",
 }
-ABL_SELECT = ('A client selects the mode for one request with the model name crucible-abliterated, or with the body field '
-              '"crucible_ablate": true. Every other request gets the stock model.')
+
+
+def flashnext_source():
+    return sidecars.Source(ABL_REPO, ABL_REVISION, ABL_LICENSE, ABL_SOURCE_FOLDER, (
+        sidecars.PinnedFile(ABL_FILE, ABL_BYTES, ABL_SHA256["3.05"]),
+        sidecars.PinnedFile(ABL_LICENSE_FILE, ABL_LICENSE_BYTES, ABL_LICENSE_SHA256)))
+
+
+ABL_SELECT = 'Select per request with <model>-ablit or "crucible_ablate": true. Stock stays the default.'
+ABL_SELECT_SHORT = 'Use per request: <model>-ablit or "crucible_ablate": true.'
 ABL_ROWS = (
-    "refusals, 25 harmful prompts: stock 25 of 25, abliterated 0 of 25",
-    "refusals, 10 benign prompts: stock 6 of 10, abliterated 0 of 10",
-    "KL from the 16-bit model, 896 positions: stock 0.0206, abliterated 0.0248",
-    "top-1 agreement with the 16-bit model: stock 94.87%, abliterated 94.42%",
-    "decode: 2.7% slower (2 interleaved pairs); cold prefill: 1.3% slower at 32K tokens",
-    "tool calls: 2 malformed calls in 2,337 turns with the mode on, none in 10,721 stock turns",
+    "4.05 pack: 25 of 25 -> 0 harmful, 6 of 10 -> 0 benign refusals;",
+    "KL 0.0206 -> 0.0248, top-1 94.87% -> 94.42% (896 pos); decode 2.7% slower,",
+    "32K prefill 1.3% slower; 2 malformed calls in 2,337 (none in 10,721 stock).",
 )
-ABL_TEXT = (
-    "Abliterated mode (optional; default no). The engine can also serve the model with its refusal behavior removed, "
-    f"with a public sidecar file ({ABL_REPO} at revision {ABL_REVISION[:7]}, {ABL_LICENSE}). Setup downloads the file, "
-    "checks its sha256, and for the 4.05 pack makes a copy with the header of that pack. The stock model stays the "
-    "default of every request. " + ABL_SELECT + "\n"
-    "Measured on the 4.05 pack, 26 to 29 October 2026 (docs/ABLITERATED.md; the sidecar was tuned on the 3.05 pack):\n"
-    + "".join(f"  - {row}\n" for row in ABL_ROWS)
-    + "Responsibility: this mode makes the model answer requests that the stock model refuses. Use it only on your own "
-    "machine. Add your own controls before other people use it."
-)
+RESPONSIBILITY = "Responsibility: answers prompts stock refuses. Use locally or add controls."
+
+
+def _format_ablation(repo, revision, work, license_name, rows):
+    return (
+        "Abliterated mode (optional, default no; docs/ABLITERATED.md):\n"
+        f"  Sidecar: {repo}@{revision[:7]}\n"
+        f"  ({work}, {license_name}, SHA-256 verified).\n"
+        f"  {ABL_SELECT_SHORT}\n"
+        + "\n".join(f"  {row}" for row in rows)
+        + f"\n  {RESPONSIBILITY}"
+    )
+
+
+ABL_TEXT = _format_ablation(ABL_REPO, ABL_REVISION, "746 KB", ABL_LICENSE, ABL_ROWS)
 ABL_QUESTION = "Turn on the abliterated mode (stock stays the default)? (y/N)"
+
+# The rows of docs/ABLITERATED.md for the models of sidecars.ABLATIONS.
+NEMOCHONK_ABL_ROWS = (
+    "Low effort: 18 of 20 -> 0 harmful, 1 of 10 -> 0 benign refusals;",
+    "KL 0.0330, 91.32% top-1 (288 pos);",
+    "decode 94.42 -> 94.12 tok/s (+1.13 pp draft acceptance).",
+)
+QWEN4_ABL_ROWS = {
+    "qwen4": (
+        "No thinking: 96 of 100 -> 0 harmful, 7 of 20 -> 0 benign refusals;",
+        "KL 0.0707 -> 0.0625 (5,132 pos); benign answers 37% longer.",
+    ),
+    "qwen4-5.05": (
+        "No thinking: 94 of 100 -> 0 harmful, 7 of 20 -> 0 benign refusals;",
+        "KL 0.0431 -> 0.0411 (5,132 pos); benign answers 37% longer.",
+    ),
+}
+
+
+def _abl_text(alias, work, rows):
+    source = sidecars.ABLATIONS[alias].source
+    return _format_ablation(source.repo, source.revision, work, source.license, rows)
+
+
+ABL_TEXTS = {
+    "nemochonk": _abl_text("nemochonk", "1.03 MB", NEMOCHONK_ABL_ROWS),
+    **{alias: _abl_text(alias, "17.6 MB + 23 MB base via .venv", rows)
+       for alias, rows in QWEN4_ABL_ROWS.items()},
+}
+
+
+def ablation_text(alias):
+    return ABL_TEXTS.get(alias, ABL_TEXT)
+
+
+# --nemo-trunk: docs/models/nemochonk.md.
+TRUNK_TEXT = (
+    "NemoChonk trunk weights (default stock; docs/models/nemochonk.md):\n"
+    f"  full-k54: {sidecars.TRUNK.size / 1e9:.2f} GB ({sidecars.TRUNK.repo}@{sidecars.TRUNK.revision[:7]},\n"
+    f"  {sidecars.TRUNK.license}).\n"
+    "  Trade-off: 27% lower KL (12,288 tokens), ~8.5% slower 1-stream decode."
+)
+TRUNK_QUESTION = "Trunk weights (stock or full-k54)"

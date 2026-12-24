@@ -12,7 +12,7 @@ use super::clock::{Clock, SystemClock};
 use super::error::{SchedError, SchedResult};
 use super::job::SchedJob;
 use super::lines::{self, int_of, LineSink, StderrSink};
-use super::link::{EngineLink, SubprocessLink};
+use super::link::{stop_cause, EngineLink, SubprocessLink};
 use super::memory_fit::{self, MemoryFit};
 use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS, PASS_EVENTS};
 use super::sync::{lock, Event};
@@ -44,7 +44,9 @@ pub struct BatchOptions {
     pub output_timeout: f64,
     pub prefill: Option<i64>,
     pub conversation_cache_mib: i64,
-    pub paged_qsa: bool,
+    /// True when the engine's paged KV pool supports session replay and prefix caching at
+    /// `conversation_cache_mib == 0` (paged QSA, GLM-5.3, DeepSeek-V4.1; false for NemoChonk).
+    pub paged_kv_pool: bool,
     pub short_streams: i64,
     pub short_ctx: i64,
     pub packed_op: String,
@@ -95,7 +97,7 @@ impl Default for BatchOptions {
             output_timeout: 30.0,
             prefill: None,
             conversation_cache_mib: 0,
-            paged_qsa: false,
+            paged_kv_pool: false,
             short_streams: 0,
             short_ctx: 0,
             packed_op: "verify_step".into(),
@@ -159,7 +161,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if !short_ok {
         return bad("Use 1..streams-1 short streams with a short context below the full context.");
     }
-    let has_cache = o.conversation_cache_mib != 0 || o.paged_qsa;
+    let has_cache = o.conversation_cache_mib != 0 || o.paged_kv_pool;
     if o.session_replay && !has_cache {
         return bad("Session replay needs a conversation cache.");
     }
@@ -209,11 +211,18 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if let Some(p) = o.prefill {
         add(&["--prefill", &p.to_string()]);
     }
+    let policy = super::family_policy::SchedFamilyPolicy::from_checkpoint(Path::new(&o.checkpoint));
     let has_loop_adapter = match &o.environ {
         Some(env) => env.contains_key("CRUCIBLE_LOOP_ADAPTER"),
         None => std::env::var_os("CRUCIBLE_LOOP_ADAPTER").is_some(),
     };
-    if o.conversation_cache_mib != 0 || o.short_streams != 0 || has_loop_adapter {
+    // MuseGlimmerHostServe defaults cache_mib to 2048 when omitted (unlike other backends that default
+    // to 0), so forward explicit 0 to enforce UMA fit without breaking Hy4 (which rejects the flag).
+    if o.conversation_cache_mib != 0
+        || o.short_streams != 0
+        || has_loop_adapter
+        || policy.forwards_zero_conversation_cache
+    {
         add(&["--conversation-cache-mib", &o.conversation_cache_mib.to_string()]);
     }
     if o.short_streams != 0 {
@@ -223,7 +232,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
         add(&["--session-replay", "1"]);
     }
     if let Some(v) = o.slot_resume {
-        if !binary(Some(v)) || (!o.session_replay && !crate::cli::nemochonk::is_nano(Path::new(&o.checkpoint))) {
+        if !binary(Some(v)) || (!o.session_replay && !policy.allows_slot_resume_without_replay) {
             return bad("Slot resume is 0 or 1 and needs session replay.");
         }
         add(&["--slot-resume", &v.to_string()]);
@@ -252,7 +261,7 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
         return Err(SchedError::value(format!("The MTP window is 0..{}.", crate::api::MAX_MTP_WINDOW)));
     }
     // An explicit 4096 is a bounded override on Qwen4, not the engine default.
-    if !crate::cli::formats::is_hy4(Path::new(&o.checkpoint)) {
+    if policy.forwards_mtp_window_flag {
         add(&["--mtp-window", &o.mtp_window.to_string()]);
     }
     if let Some(dir) = &o.state_dir {
@@ -338,7 +347,8 @@ impl ReadyCheck {
         {
             return Err(SchedError::protocol("The engine did not return the selected batch protocol."));
         }
-        let nano = config.model.arch == "nemochonk";
+        let policy = config.policy();
+        let nano = policy.validates_nano_ready_layout;
         let rows = int_of(ready.get("prefill_rows"));
         if nano || config.markers == [35, 9, 2] {
             use crate::cli::nemochonk::{MAX_STREAMS, PREFILL};
@@ -349,19 +359,17 @@ impl ReadyCheck {
                 2..=MAX_STREAMS => rows.is_some_and(|r| (PREFILL..=2048).contains(&r) && r % PREFILL == 0),
                 _ => false,
             };
-            if !nano || !config.model_reported || !valid_rows || self.short_streams != 0
+            if !nano
+                || !config.model_reported
+                || !valid_rows
+                || self.short_streams != 0
                 || (model.vocab, model.eos, model.layers, model.hidden) != (262144, 2, 72, 3072)
             {
                 return Err(SchedError::protocol("The engine did not report a valid NemoChonk Nano layout."));
             }
         }
         // These plugins resolve --prefill 0 to their default grids before reporting ready.
-        let requested = match self.requested_prefill {
-            Some(0 | crate::cli::nemochonk::PREFILL) if nano => rows,
-            Some(0) if config.model.arch == "glm5_next" => Some(config.context.min(2048)),
-            Some(0) if config.model.arch == "deepseek_v41" => Some(config.context.min(4096)),
-            other => other,
-        };
+        let requested = policy.resolve_requested_prefill(self.requested_prefill, rows, config.context);
         match rows {
             Some(rows) if (0..=4096).contains(&rows) && requested.is_none_or(|p| p == rows) => {
                 self.prefill_rows = Some(rows)
@@ -377,6 +385,10 @@ impl ReadyCheck {
         let has_state_dir = self.requested_state_dir.as_ref().is_some_and(|d| !d.is_empty());
         self.state_disk = has_state_dir && matches!(ready.get("state_disk"), Some(Value::Bool(true)));
         config.kv_pool_op = matches!(ready.get("kv_pool"), Some(Value::Bool(true)));
+        config.kv_pool_release_op = matches!(ready.get("kv_pool_release"), Some(Value::Bool(true)));
+        config.cache_breakpoints_op = matches!(ready.get("cache_breakpoints"), Some(Value::Bool(true)));
+        config.append_op = matches!(ready.get("append"), Some(Value::Bool(true)));
+        config.fork_op = matches!(ready.get("fork"), Some(Value::Bool(true)));
         if self.state_disk || (config.kv_pool_op && has_state_dir) {
             config.flush_seconds = STATE_FLUSH_SECONDS;
         }
@@ -393,11 +405,11 @@ impl ReadyCheck {
     }
 }
 
+/// The longest wait of POST /v1/crucible/kv-pool/release for the end of the running engine command.
+const KV_POOL_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Select the shared-prefix admission grid and minimum shared prefix cut for a batched engine.
-/// Paged-KV Qwen4/Flash-Next and GLM-5.3 keep recurrent checkpoints in host RAM even when auto-fit
-/// sets `--conversation-cache-mib 0`, so `kv_pool_op` enables shared-prefix admission independently.
-/// NemoChonk requires `conversation_cache_mib > 0` because its host checkpoint path disables when 0.
-/// Under `CRUCIBLE_EXACT=1` (`exact_mode`), Qwen4/Flash-Next skip off-grid cuts so GDN stays exact.
+#[cfg(test)]
 pub(super) fn prefix_admission_plan(
     arch: &str,
     conversation_cache_mib: i64,
@@ -406,17 +418,13 @@ pub(super) fn prefix_admission_plan(
     prefill_rows: Option<i64>,
     exact_mode: bool,
 ) -> (Option<usize>, usize) {
-    if streams <= 1 || (conversation_cache_mib <= 0 && !kv_pool_op) {
-        return (None, 0);
-    }
-    match arch {
-        "glm5_next" => (prefill_rows.filter(|&grid| grid > 0).map(|grid| grid as usize), 0),
-        "nemochonk" if conversation_cache_mib > 0 => (Some(1), 256), // Requires host cache budget > 0.
-        // Paged Qwen4 / Flash-Next save 64-token recurrent checkpoints; keep a 256-token floor so
-        // short prompts sharing a small chat header still batch in PrefillBatch.
-        "qwen4_moe" | "qwen4_exp" | "qwen4_dense" if kv_pool_op && !exact_mode => (Some(64), 256),
-        _ => (None, 0),
-    }
+    super::family_policy::SchedFamilyPolicy::from_arch(arch).prefix_admission_plan(
+        conversation_cache_mib,
+        kv_pool_op,
+        streams,
+        prefill_rows,
+        exact_mode,
+    )
 }
 
 /// The close() of the backend, shared with the worker thread (also the serial backend's).
@@ -464,6 +472,8 @@ pub struct BatchedEngineBackend {
     pub memory_fit: Option<MemoryFit>,
     pub streams: i64,
     pub prefill_rows: Option<i64>,
+    pub state_disk: bool,
+    pub load_seconds: Option<f64>,
     pub engine_arguments: Vec<String>,
     pub worker_done: Arc<Event>,
 }
@@ -489,6 +499,7 @@ impl BatchedEngineBackend {
         options: BatchOptions,
         custom_link: Option<Box<dyn FnOnce(&[String], &Environ, Arc<Shared>) -> SchedResult<Arc<dyn EngineLink>>>>,
     ) -> SchedResult<Arc<BatchedEngineBackend>> {
+        let load_start = std::time::Instant::now();
         let mut plan = plan(&options)?;
         let environ = options.environ.clone().unwrap_or_else(os_environ);
         let checkpoint = Path::new(&options.checkpoint);
@@ -575,7 +586,7 @@ impl BatchedEngineBackend {
             let _ = closer.close();
             return Err(error);
         }
-        if dsv41_wants_engram_map && shared.config().model.arch == "deepseek_v41" {
+        if dsv41_wants_engram_map && shared.config().policy().requires_engram_map {
             if let Err(error) = Self::install_dsv41_engram_token_map(checkpoint, link.as_ref(), &shared) {
                 let _ = closer.close();
                 return Err(error);
@@ -588,9 +599,9 @@ impl BatchedEngineBackend {
         batch.slot_lru.configure_slots(&check.free_contexts, shared.clock.monotonic());
         batch.prefill_rows = check.prefill_rows;
         batch.kv_pool_op = shared.config().kv_pool_op;
+        batch.kv_pool_release_op = shared.config().kv_pool_release_op;
         let exact_mode = environ.get("CRUCIBLE_EXACT").is_some_and(|v| v == "1");
-        let (prefix_grid, prefix_min_cut) = prefix_admission_plan(
-            shared.config().model.arch.as_str(),
+        let (prefix_grid, prefix_min_cut) = shared.config().policy().prefix_admission_plan(
             options.conversation_cache_mib,
             batch.kv_pool_op,
             check.streams,
@@ -609,7 +620,8 @@ impl BatchedEngineBackend {
         batch.interleave_min_rows = options.interleave_min_rows;
         if batch.prefill_interleave != 0 {
             let mut cfg = shared.config_mut();
-            cfg.event_capacity = interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, cfg.model.layers);
+            cfg.event_capacity =
+                interleave_event_capacity(cfg.event_capacity, batch.prefill_interleave, cfg.model.layers);
         }
         batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
@@ -628,6 +640,7 @@ impl BatchedEngineBackend {
         }
         let state = Arc::new(Mutex::new(batch));
         let worker_done = Arc::new(Event::new());
+        let load_seconds = Some(load_start.elapsed().as_secs_f64());
         let backend = Arc::new(BatchedEngineBackend {
             shared: shared.clone(),
             link,
@@ -637,6 +650,8 @@ impl BatchedEngineBackend {
             memory_fit: check.memory_fit.clone(),
             streams: check.streams,
             prefill_rows: check.prefill_rows,
+            state_disk: check.state_disk,
+            load_seconds,
             engine_arguments: arguments,
             worker_done: worker_done.clone(),
         });
@@ -700,7 +715,8 @@ impl BatchedEngineBackend {
         batch_submit(&self.shared, ids, request, options)
     }
 
-    /// server/backend.py: continue_job. Queue the continuation (linked to job), then cancel job.
+    /// server/backend.py: continue_job. A held job gives its slot to the continuation (append.rs). Otherwise queue the
+    /// continuation (linked to job), then cancel job.
     pub fn continue_with(
         &self,
         job: &Arc<SchedJob>,
@@ -708,10 +724,7 @@ impl BatchedEngineBackend {
         request: &Request,
         options: &SubmitOptions,
     ) -> SchedResult<Arc<SchedJob>> {
-        let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
-        let follow = self.submit_job(ids, request, &options)?;
-        job.cancel_job();
-        Ok(follow)
+        batch_continue(&self.shared, job, ids, request, options)
     }
 
     /// session_counts(): (busy sessions, sessions)
@@ -752,13 +765,27 @@ pub fn batch_submit(
     batch_submit_checked(shared, ids, request, options, &mut || false)
 }
 
-fn batch_submit_checked(
+/// BatchedEngineBackend.continue_with on the shared state.
+pub fn batch_continue(
     shared: &Shared,
+    job: &Arc<SchedJob>,
     ids: &[i64],
     request: &Request,
     options: &SubmitOptions,
-    gone: &mut dyn FnMut() -> bool,
 ) -> SchedResult<Arc<SchedJob>> {
+    let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
+    if job.is_held() && !job.is_cancelled() {
+        let follow = build_job(shared, ids, &batched_request(request)?, &options)?;
+        super::append::enqueue_append(shared, &follow)?;
+        return Ok(follow);
+    }
+    let follow = batch_submit(shared, ids, request, &options)?;
+    job.cancel_job();
+    Ok(follow)
+}
+
+/// The speculation settings that the batched engine runs, or a 400 for the ones that only serial mode has.
+fn batched_request(request: &Request) -> SchedResult<Request> {
     let mut request = request.clone();
     if request.spec != 0 && request.max_tokens > 1 {
         // G6a: solo speculative steps with one fixed head; serial serve is the reference.
@@ -781,6 +808,17 @@ fn batch_submit_checked(
         }
         request.draft_adapt = Some(0);
     }
+    Ok(request)
+}
+
+fn batch_submit_checked(
+    shared: &Shared,
+    ids: &[i64],
+    request: &Request,
+    options: &SubmitOptions,
+    gone: &mut dyn FnMut() -> bool,
+) -> SchedResult<Arc<SchedJob>> {
+    let request = batched_request(request)?;
     let reservation = Reservation::new(shared, ids.len() as i64)?;
     let mut job = build_job(shared, ids, &request, options)?;
     if let Some(router) = &shared.pd {
@@ -792,6 +830,45 @@ fn batch_submit_checked(
     enqueue(shared, &job, Some(reservation))?;
     shared.work_ready.set();
     Ok(job)
+}
+
+/// The choices of an n > 1 request as one queue entry: one leader and its siblings (fork.rs). They have the same prompt
+/// and options.
+pub fn batch_submit_choices(
+    shared: &Shared,
+    ids: &[i64],
+    requests: &[Request],
+    options: &SubmitOptions,
+    gone: &mut dyn FnMut() -> bool,
+) -> SchedResult<Vec<Arc<SchedJob>>> {
+    let requests = requests.iter().map(batched_request).collect::<SchedResult<Vec<_>>>()?;
+    let (first, rest) = requests.split_first().ok_or_else(|| SchedError::value("no choices"))?;
+    let reservation = Reservation::new(shared, ids.len() as i64)?;
+    let mut leader = build_job(shared, ids, first, options)?;
+    if let Some(router) = &shared.pd {
+        // Only the leader can use a remote prefill. The dispatch can replace the job.
+        router.dispatch(&mut leader, ids, first, options, &mut || shared.closed.is_set() || gone())?;
+        if leader.payload.fields.contains_key("pd_ticket") && (shared.closed.is_set() || gone()) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        }
+    }
+    let options = SubmitOptions { fork_of: Some(leader.clone()), ..options.clone() };
+    let mut siblings = vec![];
+    for request in rest {
+        match build_job(shared, ids, request, &options) {
+            Ok(job) => siblings.push(job),
+            Err(error) => {
+                leader.set_siblings(siblings);
+                super::fork::remove_pixels(&leader);
+                return Err(error);
+            }
+        }
+    }
+    leader.set_siblings(siblings.clone());
+    enqueue(shared, &leader, Some(reservation))?;
+    shared.work_ready.set();
+    siblings.insert(0, leader);
+    Ok(siblings)
 }
 
 /// server/batch_backend.py: _work. The worker loop; an error fails the backend and closes it.
@@ -822,7 +899,7 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
     if let Err(error) = result {
         if !shared.closed.is_set() {
             shared.emit(&lines::worker_error_line(&error));
-            shared.set_fatal(WORKER_FAILED);
+            stop_cause(shared, &error, WORKER_FAILED);
             if let Err(close_error) = closer.close() {
                 // Python lets this escape the thread (threading.excepthook prints it); the log keeps its type.
                 shared.emit(&lines::worker_error_line(&close_error));
@@ -846,6 +923,16 @@ impl Backend for BatchedEngineBackend {
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
         let job = self.submit_job(ids, request, &SubmitOptions::from_dict(options))?;
         Ok(job)
+    }
+    fn submit_choices(
+        &self,
+        ids: &[i64],
+        requests: &[Request],
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<Vec<JobRef>> {
+        let jobs = batch_submit_choices(&self.shared, ids, requests, &SubmitOptions::from_dict(options), gone)?;
+        Ok(jobs.into_iter().map(|job| job as JobRef).collect())
     }
     fn has_continue_job(&self) -> bool {
         true
@@ -908,6 +995,30 @@ impl Backend for BatchedEngineBackend {
         let outcome = super::slot_lru::SlotFinishReason::from_finish_reason(Some(finish_reason), false);
         self.shared.push_slot_outcome(session_key, outcome);
     }
+    fn pending_tokens(&self) -> i64 {
+        self.shared.pending_tokens()
+    }
+    fn prom_counters(&self) -> crate::metrics_prom::CounterSnapshot {
+        self.shared.prom.snapshot()
+    }
+    fn engine_identity(&self) -> Option<crate::traits::EngineIdentity> {
+        let cfg = self.shared.config();
+        Some(crate::traits::EngineIdentity {
+            arch: cfg.model.arch.clone(),
+            vocab: cfg.model.vocab,
+            layers: cfg.model.layers,
+            hidden: cfg.model.hidden,
+            context: cfg.context,
+            streams: self.streams,
+            prefill_rows: self.prefill_rows,
+            engine_id: cfg.engine_id.clone(),
+            kv_pool_op: cfg.kv_pool_op,
+            append_op: cfg.append_op,
+            constraint_ready: cfg.constraint_ready,
+            state_disk: self.state_disk,
+            load_seconds: self.load_seconds,
+        })
+    }
     fn kv_pool_snapshot(&self) -> Option<Dict> {
         if !self.shared.config().kv_pool_op || self.shared.closed.is_set() {
             return None;
@@ -927,6 +1038,13 @@ impl Backend for BatchedEngineBackend {
         // Wait briefly for a fresh non-blocking worker tick, never stalling HTTP behind long prefills.
         self.shared.kv_pool_ready.wait(0.15);
         lock(&self.shared.kv_pool_cache).as_ref().map(|(_, snap)| snap.clone())
+    }
+    fn kv_pool_release(&self, target_segments: u32) -> Res<Option<Dict>> {
+        if !self.shared.config().kv_pool_release_op {
+            return Ok(None);
+        }
+        // The worker answers after the engine command that runs now, for example a prefill chunk.
+        Ok(Some(self.shared.release_kv_pool(target_segments, KV_POOL_RELEASE_TIMEOUT)?))
     }
 }
 
@@ -1085,6 +1203,125 @@ mod tests {
         for bad in [0, 17] {
             let opts = BatchOptions { streams: bad, ..BatchOptions::default() };
             assert!(plan(&opts).is_err(), "streams={bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_ready_check_accepts_prefill_zero_default() {
+        let ready_json = |ctx: i64, rows: i64| {
+            crucible_chat::pyjson::loads(&format!(
+                r#"{{"event":"ready","protocol":"batch-v1","context":{ctx},"streams":1,"prefill_rows":{rows},"slot_contexts":[{ctx}],"kv_pool":false,"kv_pool_release":false,"state_disk":false,"model":{{"arch":"muse_glimmer","vocab":202048,"eos":200001,"layers":52,"hidden":6656}}}}"#
+            ))
+            .unwrap()
+        };
+        for resolved in [256i64, 512, 2048] {
+            let mut check = ReadyCheck {
+                streams: 1,
+                requested_prefill: Some(0),
+                expected_contexts: vec![4096],
+                requested_layout: (1, 4096, 0),
+                ..ReadyCheck::default()
+            };
+            let mut config = EngineConfig { context: 4096, stop_ids: vec![200001], ..EngineConfig::default() };
+            let ready = ready_json(4096, resolved);
+            check.validate(&mut config, &ready).expect("muse_glimmer --prefill 0 should accept default grid");
+            assert_eq!(check.prefill_rows, Some(resolved));
+        }
+        // Short contexts clamp the fast-mode default (2048) and exact-mode default (256) to ctx.
+        for (ctx, resolved) in [(1024i64, 1024i64), (1024, 256), (128, 128)] {
+            let mut check = ReadyCheck {
+                streams: 1,
+                requested_prefill: Some(0),
+                expected_contexts: vec![ctx],
+                requested_layout: (1, ctx, 0),
+                ..ReadyCheck::default()
+            };
+            let mut config = EngineConfig { context: ctx, stop_ids: vec![200001], ..EngineConfig::default() };
+            check
+                .validate(&mut config, &ready_json(ctx, resolved))
+                .unwrap_or_else(|e| panic!("ctx={ctx} resolved={resolved} should pass: {e:?}"));
+            assert_eq!(check.prefill_rows, Some(resolved));
+        }
+        for (ctx, bad) in [(4096i64, 0i64), (4096, 1024), (4096, 4096), (1024, 2048)] {
+            let mut check = ReadyCheck {
+                streams: 1,
+                requested_prefill: Some(0),
+                expected_contexts: vec![ctx],
+                requested_layout: (1, ctx, 0),
+                ..ReadyCheck::default()
+            };
+            let mut config = EngineConfig { context: ctx, stop_ids: vec![200001], ..EngineConfig::default() };
+            assert!(check.validate(&mut config, &ready_json(ctx, bad)).is_err(), "ctx={ctx} bad={bad} must fail");
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_plan_forwards_zero_conversation_cache_mib_and_hy4_omits_it() {
+        let root = std::env::temp_dir().join(format!("crucible-bb-mg-cache0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mg = root.join("muse_glimmer");
+        let hy4 = root.join("hy4");
+        std::fs::create_dir_all(&mg).unwrap();
+        std::fs::create_dir_all(&hy4).unwrap();
+        std::fs::write(
+            mg.join("config.json"),
+            r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#,
+        )
+        .unwrap();
+        std::fs::write(hy4.join("config.json"), r#"{"model_type":"hy_v4_flash"}"#).unwrap();
+
+        let mg_plan = plan(&BatchOptions {
+            checkpoint: mg.to_string_lossy().into_owned(),
+            streams: 1,
+            context: 32768,
+            conversation_cache_mib: 0,
+            ..BatchOptions::default()
+        })
+        .expect("Muse-Glimmer plan with cache=0 must succeed");
+        assert!(
+            mg_plan.engine_options.windows(2).any(|w| w == ["--conversation-cache-mib", "0"]),
+            "Muse-Glimmer must forward --conversation-cache-mib 0: {:?}",
+            mg_plan.engine_options
+        );
+
+        let hy4_plan = plan(&BatchOptions {
+            checkpoint: hy4.to_string_lossy().into_owned(),
+            streams: 1,
+            context: 32768,
+            conversation_cache_mib: 0,
+            ..BatchOptions::default()
+        })
+        .expect("Hy4 plan with cache=0 must succeed");
+        assert!(
+            !hy4_plan.engine_options.iter().any(|a| a == "--conversation-cache-mib"),
+            "Hy4 must not receive --conversation-cache-mib: {:?}",
+            hy4_plan.engine_options
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ready_check_parses_cache_breakpoints_capability() {
+        let with_cap = crucible_chat::pyjson::loads(
+            r#"{"event":"ready","protocol":"batch-v1","context":4096,"streams":1,"prefill_rows":2048,"slot_contexts":[4096],"kv_pool":true,"cache_breakpoints":true,"model":{"arch":"qwen4_moe","vocab":248320,"eos":248044,"layers":40,"hidden":2048}}"#,
+        )
+        .unwrap();
+        let without_cap = crucible_chat::pyjson::loads(
+            r#"{"event":"ready","protocol":"batch-v1","context":4096,"streams":1,"prefill_rows":2048,"slot_contexts":[4096],"kv_pool":false,"model":{"arch":"qwen4_moe","vocab":248320,"eos":248044,"layers":40,"hidden":2048}}"#,
+        )
+        .unwrap();
+        for (ready, expect_cap) in [(with_cap, true), (without_cap, false)] {
+            let mut check = ReadyCheck {
+                streams: 1,
+                requested_prefill: Some(2048),
+                expected_contexts: vec![4096],
+                requested_layout: (1, 4096, 0),
+                ..ReadyCheck::default()
+            };
+            let mut config = EngineConfig { context: 4096, stop_ids: vec![248044], ..EngineConfig::default() };
+            check.validate(&mut config, &ready).unwrap();
+            assert_eq!(config.cache_breakpoints_op, expect_cap);
         }
     }
 }

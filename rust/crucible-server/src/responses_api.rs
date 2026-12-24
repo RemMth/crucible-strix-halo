@@ -10,7 +10,7 @@ use crate::dict;
 use crate::error::{ApiError, Res};
 use crate::pyval::{dumps_ascii, uuid4_hex, wall_time};
 use crate::request::Request;
-use crate::wire::{Adapter, OutView, Sink, Wire};
+use crate::wire::{Adapter, OutView, Part, Sink, Wire};
 use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
 use std::collections::{HashMap, HashSet};
@@ -373,7 +373,7 @@ impl History {
             return Err(fail(format!("{place} must be an object."), "input"));
         };
         let kind = match item.get("type") {
-            None => Some("message"),
+            None | Some(Value::Null) => Some("message"),
             Some(v) => v.as_str(),
         };
         match kind {
@@ -398,9 +398,19 @@ impl History {
                     self.messages.push(dict! {"role" => "user", "content" => content});
                 } else if role == Some("assistant") {
                     let content = text_parts(item.get("content"), &format!("{place}.content"), &["output_text"])?;
-                    let mut message = dict! {"role" => "assistant", "content" => joined(&content)};
-                    self.take_reasoning(&mut message);
-                    self.messages.push(message);
+                    // Text after a call belongs to the turn of the call: the tool result follows that turn.
+                    let calls = self.reasoning.is_empty()
+                        && self.messages.last().is_some_and(|m| m.contains_key("tool_calls"));
+                    if calls {
+                        let last = self.messages.len() - 1;
+                        let before = self.messages[last].get("content").and_then(Value::as_str).unwrap_or("");
+                        let text = format!("{before}{}", joined(&content));
+                        self.messages[last].insert("content".into(), Value::Str(text));
+                    } else {
+                        let mut message = dict! {"role" => "assistant", "content" => joined(&content)};
+                        self.take_reasoning(&mut message);
+                        self.messages.push(message);
+                    }
                 } else {
                     return Err(fail(format!("{place}: role must be user, assistant, system, or developer."), "input"));
                 }
@@ -411,9 +421,11 @@ impl History {
             }
             Some("function_call") => {
                 let field = |key: &str| item.get(key).and_then(Value::as_str);
-                let (Some(call_id), Some(name), Some(arguments)) =
-                    (field("call_id"), field("name"), field("arguments"))
-                else {
+                let arguments = match item.get("arguments") {
+                    Some(Value::Null) => Some(""), // a call without arguments
+                    _ => field("arguments"),
+                };
+                let (Some(call_id), Some(name), Some(arguments)) = (field("call_id"), field("name"), arguments) else {
                     return Err(fail(format!("{place}: a function_call needs call_id, name, and arguments."), "input"));
                 };
                 let name = if absent(item.get("namespace")) {
@@ -447,8 +459,9 @@ impl History {
                         "input",
                     ));
                 }
-                let output =
-                    text_parts(item.get("output"), &format!("{place}.output"), &["input_text", "input_image"])?;
+                let empty = Value::str("");
+                let output = item.get("output").map(|v| if v.is_null() { &empty } else { v });
+                let output = text_parts(output, &format!("{place}.output"), &["input_text", "input_image"])?;
                 self.messages.push(dict! {"role" => "tool", "tool_call_id" => call_id, "content" => output});
             }
             _ => {
@@ -938,8 +951,12 @@ impl ResponsesSink {
 
     /// ResponsesSink.open_item: the index of the new state.
     fn open_item(&mut self, wire: &mut Wire, kind: Kind, item: Dict) -> Res<usize> {
-        // Text after a streamed call is the parser's fallback for a malformed or cut call.
-        let fallback = kind == Kind::Message && self.open.is_some_and(|i| self.states[i].kind == Kind::FunctionCall);
+        // Text after a call with partial arguments is the parser's fallback for a malformed or cut call.
+        let fallback = kind == Kind::Message
+            && self.open.is_some_and(|i| {
+                let state = &self.states[i];
+                state.kind == Kind::FunctionCall && crucible_chat::pyjson::loads(&state.text).is_err()
+            });
         self.close_item(wire, fallback)?;
         let index = self.items.len();
         let item_id = or_null(item.get("id"));
@@ -1117,26 +1134,26 @@ impl Sink for ResponsesSink {
     }
 
     /// ResponsesSink.reply
-    fn reply(&mut self, body: &Value, _out: &OutView) -> Value {
+    fn reply(&mut self, body: &Value, out: &OutView) -> Value {
         let choice = or_null(body.get("choices").and_then(Value::as_list).and_then(|c| c.first()));
         let message = or_null(choice.get("message"));
         let mut output = vec![];
         if let Some(text) = text_of(&message, "reasoning_content") {
             output.push(Value::Dict(reasoning_item(Some(text), "completed", None)));
         }
-        if let Some(text) = text_of(&message, "content") {
-            output.push(Value::Dict(message_item(Some(text), "completed", None)));
-        }
-        if let Some(Value::List(calls)) = message.get("tool_calls") {
-            for call in calls {
-                let function = call.get("function");
-                output.push(Value::Dict(self.call_item(
-                    or_null(call.get("id")),
-                    or_null(function.and_then(|f| f.get("name"))),
-                    or_null(function.and_then(|f| f.get("arguments"))),
-                    "completed",
-                )));
-            }
+        for part in out.parts(&message) {
+            output.push(Value::Dict(match part {
+                Part::Text(text) => message_item(Some(text), "completed", None),
+                Part::Call(call) => {
+                    let function = call.get("function");
+                    self.call_item(
+                        or_null(call.get("id")),
+                        or_null(function.and_then(|f| f.get("name"))),
+                        or_null(function.and_then(|f| f.get("arguments"))),
+                        "completed",
+                    )
+                }
+            }));
         }
         let reason = or_null(choice.get("finish_reason"));
         let status = if reason.as_str() == Some("length") { "incomplete" } else { "completed" };
@@ -1284,7 +1301,7 @@ mod tests {
     }
 
     fn view() -> OutView {
-        OutView { prompt_count: 1, matched: None }
+        OutView { prompt_count: 1, ..Default::default() }
     }
 
     fn request(tools: &[Value]) -> Request {

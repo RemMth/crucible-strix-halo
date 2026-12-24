@@ -25,6 +25,7 @@
 #include "../gfx1151/common.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #include "../layers/numerics.h"
+#include "../runtime/prefill_checkpoints.h"
 #include "../model/deepseekv41/dspark.h"
 #include "../model/deepseekv41/gpu_state.h"
 #include "../model/deepseekv41/gpu_weights.h"
@@ -167,6 +168,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         constraints_(std::move(constraints)),
         session_cfg_(sc),
         prefill_rows_(std::max(1, prefill_rows)),
+        prefill_checkpoint_interval_(sc.prefill_checkpoint_interval),
         dspark_enabled_(enable_dspark && weights_ && weights_->dspark.loaded),
         slot_resume_(sc.slot_resume),
         cache_(MakeDsv41HostCache(sc)) {
@@ -182,6 +184,15 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     slots_.resize(static_cast<size_t>(sc.slots));
     const int max_verify = std::max(1, cfg_.geom.dspark_block_size) + 1;
     paged_ = UseDsv41UnifiedKv(sc);
+    try {
+      crucible::CheckPrefillCheckpointInterval(prefill_checkpoint_interval_, crucible::NumericsExact());
+    } catch (const std::invalid_argument& e) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string("deepseekv41 gpu session: ") + e.what());
+    }
+    if (prefill_checkpoint_interval_ > 0 && !paged_) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "deepseekv41 gpu session: --prefill-checkpoint-interval requires unified paged KV");
+    }
     std::optional<Dsv41PagedKvOptions> pool_opts;
     if (paged_) {
       // The pool keeps prefixes as shared pages and O(1) turn checkpoints, so the flat host cache and the
@@ -192,6 +203,12 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       pool_opts = PlanDsv41PagedKvOptions(sc, geom, sc.slots, dspark_enabled_, kPagedTier,
                                           AvailableHostMemoryForStart().value_or(0), std::move(spill_identity),
                                           crucible::nemochonk::HostPressureReader::ProbeDrm(), expert_cache_bytes);
+      if (prefill_checkpoint_interval_ > 0) {
+        const std::string budget_warn = crucible::FormatPrefillCheckpointBudgetWarning(
+            "deepseek-v4.1", default_ctx, prefill_checkpoint_interval_, geom.checkpoint_bytes,
+            pool_opts->cache_budget_bytes);
+        if (!budget_warn.empty()) std::fprintf(stderr, "%s\n", budget_warn.c_str());
+      }
       slab_ = std::make_unique<crucible::deepseekv41::Dsv41UnifiedKvSlab>();
       slab_->Init(geom, pool_opts->pages_per_segment, sc.slots);
       for (uint32_t s = 0; s < pool_opts->initial_segments; ++s) {
@@ -314,6 +331,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
                                   ? std::numeric_limits<uint64_t>::max()
                                   : (prompt_len + extra_kv);
 
+    if (!slots_.empty()) CheckDsv41EngramReady(slots_.front().dev_state.engram_hash);
     const bool exact_mode = crucible::NumericsExact();
     const bool needs_mtp = (dspark_enabled_ && request.spec > 0);
     const auto policy = Dsv41ConversationPolicy(request, exact_mode, engram_map_gen_);
@@ -614,8 +632,11 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     const int W = std::max(1, cfg_.geom.sliding_window);
     std::vector<Dsv41CapturePoint> points;
     if (can_cache || paged_capture) {
+      const auto img_spans = ToDsv41ImageSpanDescs(sl.images, cfg_.vision);
       points = Dsv41ChunkCapturePoints(sl.prefill_cursor, chunk_end, total, sl.req.shared_prefix_tokens,
-                                       sl.req.cache_prefix_tokens);
+                                       sl.req.cache_prefix_tokens, sl.req.cache_breakpoints,
+                                       paged_ ? prefill_checkpoint_interval_ : 0, img_spans, exact_mode,
+                                       sl.req.cache_control, /*allow_legacy_exact_splits=*/can_cache);
     }
     bool device_mutated = false;
     try {
@@ -696,7 +717,10 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         ReleaseConsumedImageSpans(sl, sub_end);
         sub_off = sub_end;
         sl.prefill_cursor = sub_end;
-        if (paged_) CommitPagedPrefill(sl, has_capture && paged_capture, cont.dec_valid, cont.mtp_valid);
+        if (paged_) {
+          CommitPagedPrefill(sl, has_capture && paged_capture && (is_last_sub || !exact_mode), cont.dec_valid,
+                             cont.mtp_valid);
+        }
         if (has_capture && can_cache) {
           crucible::deepseekv41::Dsv41GpuStateView view(sl.dev_state, stream_->handle);
           Dsv41CaptureFrontier(*cache_, view, sl.req.ids, sl.policy, cap_pt, cont.dec_valid, cont.mtp_valid, exact_mode,
@@ -791,7 +815,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           const size_t b = group[0];
           Slot& sl = *slot_ptrs[b];
           props.push_back(crucible::deepseekv41::RunDsv41ProposeDsparkTu(*model_, sl.last_token, sl.dev_state,
-                                                                         k_max_per_slot[b], /*conf_threshold=*/0.0f,
+                                                                         k_max_per_slot[b],
+                                                                         draft_confidence_,
                                                                          exact_mode, stream_->handle,
                                                                          ScreenHint(sl, exact_mode)));
         } else {
@@ -807,7 +832,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             batch_hint = CombineHeadScreenHint(batch_hint, ScreenHint(*slot_ptrs[b], exact_mode));
           }
           props = crucible::deepseekv41::RunDsv41ProposeDsparkBatchTu(
-              *model_, seeds, states, max_drafts, /*conf_threshold=*/0.0f, exact_mode, stream_->handle, batch_hint);
+              *model_, seeds, states, max_drafts, draft_confidence_, exact_mode,
+              stream_->handle, batch_hint);
         }
         std::vector<int> no_buckets;
         for (size_t i = 0; i < group.size(); ++i) {
@@ -1238,7 +1264,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     crucible::deepseekv41::DsparkProposal prop;
     try {
       prop = crucible::deepseekv41::RunDsv41ProposeDsparkTu(*model_, sl.last_token, sl.dev_state, k_max,
-                                                            /*conf_threshold=*/0.0f, exact_mode, stream_->handle,
+                                                            draft_confidence_, exact_mode,
+                                                            stream_->handle,
                                                             ScreenHint(sl, exact_mode));
     } catch (...) {
       poisoned_ = true;
@@ -1429,6 +1456,17 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     if (!kv_mgr_ || poisoned_) return;
     try {
       kv_mgr_->TickMaintenance();
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
+  }
+
+  std::string KvPoolReleaseJson(uint32_t target_segments) override {
+    std::lock_guard<std::mutex> model_lk(*model_mu_);
+    if (!kv_mgr_ || poisoned_) return {};
+    try {
+      return kv_mgr_->ReleaseSegmentsJson(target_segments);
     } catch (...) {
       poisoned_ = true;
       throw;
@@ -1883,6 +1921,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   std::shared_ptr<Dsv41ConstraintBundle> constraints_;
   SessionConfig session_cfg_;
   int prefill_rows_ = crucible::deepseekv41::kDsv41DefaultPrefillRows;
+  int prefill_checkpoint_interval_ = 0;
   bool dspark_enabled_ = false;
   bool slot_resume_ = true;
   bool poisoned_ = false;
@@ -1995,11 +2034,9 @@ class DeepseekV41GpuEngine final : public EngineBackend {
 
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     if (gpu_weights_ && gpu_model_ && shared_stream_) {
-      // Spilled pages are valid only for the same checkpoint, geometry, DSpark layout, and Engram token map.
       const std::string spill_identity =
-          "deepseekv41-kv-v1|ckpt=" + checkpoint_ + "|layers=" + std::to_string(cfg_.geom.num_hidden_layers) +
-          "|mtp=" + (enable_dspark_ ? "1" : "0") +
-          "|engram=" + std::to_string(HashDsv41EngramTokenMap(gpu_weights_->engram_token_map));
+          config.state_dir.empty() ? std::string{}
+                                   : Dsv41SpillIdentity(checkpoint_, cfg_.geom.num_hidden_layers, enable_dspark_);
       return std::make_unique<DeepseekV41GpuSession>(cfg_, gpu_weights_, gpu_model_, vision_weights_, vision_ws_,
                                                      model_mu_, shared_stream_, info_.context, info_.prefill_rows,
                                                      enable_dspark_, config, constraints_, spill_identity,

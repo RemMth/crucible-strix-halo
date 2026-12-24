@@ -6,6 +6,7 @@
 #pragma once
 
 #include "kv_page_pool.h"
+#include "kv_pool_release.h"
 #include "kv_spill_policy.h"
 #include "sha256.h"
 
@@ -45,6 +46,10 @@ class QsaKvSlabBackend {
   virtual void RestoreKvPage(int32_t pool_pid, const uint8_t* src_host) = 0;
   virtual bool SaveRecurrentCheckpoint(int slot, uint8_t* dst_host) = 0;
   virtual void RestoreRecurrentCheckpoint(int slot, const uint8_t* src_host) = 0;
+  // Copies every state outside the pages that a decode row of the slot reads: the recurrent state, the raw keys of the
+  // open 4-row group and the token history. A page-boundary checkpoint has no raw keys, so it cannot serve a prompt end.
+  // Returns false, with the target unchanged, when the source has rows that wait for replay.
+  virtual bool CopyRecurrentState(int /*dst_slot*/, int /*src_slot*/) { return false; }
   virtual void Synchronize() = 0;
 };
 
@@ -59,6 +64,7 @@ struct QsaKvPoolOptions {
   uint64_t cache_budget_bytes = uint64_t(2048) << 20;
   uint64_t reserve_bytes = uint64_t(8192) << 20;
   double idle_shrink_seconds = 45.0;
+  double cold_max_idle_seconds = 0.0;
   std::string state_dir;
   int state_disk_gib = 64;
   int state_disk_write_gib_per_day = 300;
@@ -147,6 +153,7 @@ class QsaUnifiedKvController {
     slab_.ConfigureDynamic(pps, min_s, max_s, opts_.max_slots);
 
     KvPagePoolConfig pcfg;
+    pcfg.cold_max_idle_seconds = opts_.cold_max_idle_seconds;
     pcfg.pages_per_segment = pps;
     pcfg.min_segments = min_s;
     pcfg.initial_segments = min_s;
@@ -178,13 +185,15 @@ class QsaUnifiedKvController {
       scfg.write_delay_ms = static_cast<uint32_t>(std::max(0, opts_.state_disk_write_delay_ms));
       scfg.page_payload_bytes = static_cast<size_t>(opts_.page_payload_bytes);
       scfg.runtime_identity = nemochonk::KvPageSpillStore::ComputeRuntimeIdentity(opts_.runtime_identity_key);
-      spill_store_ = std::make_unique<nemochonk::KvPageSpillStore>(std::move(scfg));
-      if (pcfg.spill.thermal_gate_enabled) {
+      spill_store_ = nemochonk::KvPageSpillStore::Open(std::move(scfg));
+      if (spill_store_ && pcfg.spill.thermal_gate_enabled) {
         thermal_.Configure(spill_store_->PageDirectory());
         thermal_.StartSampler();
       }
-      const PoolClock init_clk = NowClock();
-      kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
+      if (spill_store_) {
+        const PoolClock init_clk = NowClock();
+        kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
+      }
     }
   }
 
@@ -335,6 +344,7 @@ class QsaUnifiedKvController {
       PrepareSlotForDecode(slot);
       if (matched_tokens > 0 && best_ckpt_id != 0) {
         slab_.RestoreRecurrentCheckpoint(slot, ckpt_store_.at(best_ckpt_id).data.data());
+        TouchCheckpointLru(ckpt_lru_, ckpt_store_, best_ckpt_id);
       }
     } catch (...) {
       // The caller takes ownership only after OpenRequest returns. Keep the verified
@@ -355,6 +365,69 @@ class QsaUnifiedKvController {
     return res;
   }
 
+  // Opens `request_id` on the free slot `dst_slot` at the prompt end of `src_slot`: the slots share every full page, and
+  // the new slot gets its own copy of the open tail page and of the recurrent state. The caller has checked that the
+  // two prompts are equal. Returns false with nothing changed when the source has decoded, has private blocks or uses
+  // no shared cache, or when the pool has no page or lease for it; the caller then opens the request as any other.
+  bool ForkSlot(uint64_t request_id, int src_slot, int dst_slot, uint64_t slot_generation) {
+    if (!CanForkSlot(src_slot, dst_slot)) return false;
+    const SlotEntry src = slots_[size_t(src_slot)];
+    DrainSpillCompletions();
+    const bool open_tail = src.token_count % kKvPageTokens != 0;
+    if (open_tail && (kv_pool_->AllocatableFreePages() == 0 || NeedsLowWaterExpand(1, 0))) EnsurePagesOrExpand(1, 0);
+
+    const uint64_t seq_id = ++seq_nonce_;
+    const uint64_t admit = ++admit_seq_;
+    if (!kv_pool_->ForkSequence(src.pool_seq_id, seq_id, admit)) return false;
+    auto& entry = slots_[size_t(dst_slot)];
+    const auto undo = [&] {
+      entry = SlotEntry{};
+      kv_pool_->ReleaseSequence(seq_id, /*keep_in_cache=*/true);
+      ReclaimEvictedCheckpoints();
+      slab_.BindSlotPages(dst_slot, {}, /*attach_overflow=*/false);
+    };
+    try {
+      // Decode rows reach the bound tail before the pool commits them, so the tail must be private before any step.
+      const TailPrivateResult tail = kv_pool_->MakeTailPrivate(seq_id, NowClock());
+      ReclaimEvictedCheckpoints();
+      if (!tail.ok) {
+        undo();
+        return false;
+      }
+      if (tail.cow_copy) {
+        slab_.CopyPageRows(tail.cow_copy->dst_page_id, 0, tail.cow_copy->src_page_id, 0,
+                           static_cast<int>(tail.cow_copy->partial_len));
+      }
+      entry = src;
+      entry.request_id = request_id;
+      entry.slot_generation = slot_generation;
+      entry.pool_seq_id = seq_id;
+      entry.bound_generation = 0;
+      entry.admit_order = admit;
+      entry.spilled_pages = 0;
+      entry.matched_ckpt_id = 0;
+      entry.opened_at = Clock::now();
+      PrepareSlotForDecode(dst_slot);
+      if (!slab_.CopyRecurrentState(dst_slot, src_slot)) {
+        undo();
+        return false;
+      }
+    } catch (...) {
+      undo();
+      throw;
+    }
+    TouchHighUsageIfNeeded();
+    return true;
+  }
+
+  // Requests that wait in the queue came first, so a fork does not pass them.
+  bool CanForkSlot(int src_slot, int dst_slot) const {
+    if (!SlotActive(src_slot) || dst_slot < 0 || size_t(dst_slot) >= slots_.size() || SlotActive(dst_slot)) return false;
+    const SlotEntry& src = slots_[size_t(src_slot)];
+    return src.generated_tokens == 0 && src.written_tokens == src.token_count && src.cache_control == "auto" &&
+           admission_->QueueSize() == 0 && kv_pool_->ActiveSequenceCount() < kv_pool_->MaxActiveSequences();
+  }
+
   // Re-applies the matched recurrent checkpoint after a caller resets slot scratch/MTP buffers.
   void RestoreSlotRecurrentCheckpoint(int slot) {
     const auto& entry = slots_.at(size_t(slot));
@@ -362,6 +435,7 @@ class QsaUnifiedKvController {
     const auto it = ckpt_store_.find(entry.matched_ckpt_id);
     if (it != ckpt_store_.end()) {
       slab_.RestoreRecurrentCheckpoint(slot, it->second.data.data());
+      TouchCheckpointLru(ckpt_lru_, ckpt_store_, entry.matched_ckpt_id);
     }
   }
 
@@ -421,6 +495,12 @@ class QsaUnifiedKvController {
     }
   }
 
+  // The later rows of the slot do not belong to its tenant. Its finished blocks stay shared; no later block becomes so.
+  void StopSharing(int slot) {
+    auto& entry = slots_.at(size_t(slot));
+    if (entry.active && entry.cache_control == "auto") entry.cache_control = "refresh";
+  }
+
   // Canonicalizes completed 64-token blocks after prefill writes finish into private pages (Phase 2B C3).
   void CanonicalizeCompleted(int slot, size_t written_tokens) {
     auto& entry = slots_.at(size_t(slot));
@@ -464,6 +544,21 @@ class QsaUnifiedKvController {
   // sequence cannot grow further.
   QsaCommitResult CommitDecodeTokens(int slot, std::span<const int32_t> committed_tokens,
                                      bool allow_preempt = true) {
+    return Grow(slot, committed_tokens, allow_preempt, /*written=*/true);
+  }
+
+  // Adds prompt tokens to a live slot. Their rows run later, so no block becomes shared before CanonicalizeCompleted
+  // sees its rows. A full pool returns false: the slot and its peers stay as they were.
+  bool ExtendPrompt(int slot, std::span<const int32_t> tokens) {
+    const bool ceiling = pressure_ceiling_;
+    if (!SlotActive(slot) || tokens.empty()) return false;
+    if (Grow(slot, tokens, /*allow_preempt=*/false, /*written=*/false).outcome == QsaCommitOutcome::Ok) return true;
+    pressure_ceiling_ = ceiling;
+    return false;
+  }
+
+ private:
+  QsaCommitResult Grow(int slot, std::span<const int32_t> committed_tokens, bool allow_preempt, bool written) {
     QsaCommitResult out;
     auto& entry = slots_.at(size_t(slot));
     if (!entry.active || committed_tokens.empty()) return out;
@@ -550,20 +645,26 @@ class QsaUnifiedKvController {
                          static_cast<int>(gr.cow_copy->partial_len));
     }
     const auto pages_after = kv_pool_->GetPageTableView(entry.pool_seq_id);
-    if (overflow_rows > 0 && pages_after.num_pages > 0) {
+    // Only a pass writes rows to the overflow page. The rows of an extended prompt have not run.
+    if (written && overflow_rows > 0 && pages_after.num_pages > 0) {
       slab_.CopyFromOverflow(pages_after.page_ids[pages_after.num_pages - 1], slot, overflow_rows);
     }
 
     entry.token_count += committed_tokens.size();
-    entry.written_tokens = entry.token_count;
-    entry.generated_tokens += committed_tokens.size();
-    if (entry.cache_control == "auto" && prev_tokens / kKvPageTokens != entry.token_count / kKvPageTokens)
+    if (written) {
+      entry.written_tokens = entry.token_count;
+      entry.generated_tokens += committed_tokens.size();
+    } else {
+      entry.prompt_tokens = entry.token_count;
+    }
+    if (written && entry.cache_control == "auto" && prev_tokens / kKvPageTokens != entry.token_count / kKvPageTokens)
       kv_pool_->CanonicalizeCompletedBlocks(entry.pool_seq_id, entry.token_count / kKvPageTokens);
     BindIfChanged(slot, entry, kv_pool_->GetPageTableView(entry.pool_seq_id));
     TouchHighUsageIfNeeded();
     return out;
   }
 
+ public:
   // Returns active slot indices sorted in ascending admit_order (oldest first for strict LIFO).
   std::vector<int> ActiveSlotsByAdmitOrder(std::span<const int> candidate_slots) const {
     std::vector<int> out(candidate_slots.begin(), candidate_slots.end());
@@ -628,6 +729,12 @@ class QsaUnifiedKvController {
     const auto counts = kv_pool_->Counts();
     return size_t(counts.cold_cached_pages) * size_t(opts_.page_payload_bytes) +
            ckpt_store_.size() * size_t(opts_.recurrent_checkpoint_bytes);
+  }
+
+  // #297: releases tail segments on demand, down to target_segments or the segments that active pages need.
+  std::string ReleaseSegmentsJson(uint32_t target_segments) {
+    return ReleaseKvSegments(*kv_pool_, target_segments, uint64_t(kv_pool_->PagesPerSegment()) * opts_.page_payload_bytes,
+                             [this] { return ExecuteShrinkTailSegment(/*allow_spill_cold=*/false); });
   }
 
   // Exact schema_version: 1 live telemetry snapshot matching GET /v1/crucible/kv-pool contract.
@@ -1013,7 +1120,10 @@ class QsaUnifiedKvController {
   }
 
   bool ExecuteShrinkTailSegment(bool allow_spill_cold, ShrinkReason reason = ShrinkReason::Manual) {
+    // The drain can free a segment that waited for disk writes. That is the one segment of this call.
+    const uint32_t before = kv_pool_->AllocatedSegments();
     DrainSpillCompletions();
+    if (kv_pool_->AllocatedSegments() < before) return true;
     if (kv_pool_->HasRetiringSegment()) {
       return TryFinalizeRetiringSegment();
     }
@@ -1056,6 +1166,7 @@ class QsaUnifiedKvController {
       TryFinalizeRetiringSegment();
       return;
     }
+    kv_pool_->ExpireColdPages(ElapsedSeconds());
     TouchHighUsageIfNeeded();
     if (!kv_pool_->CanShrinkTailSegment()) return;
     const nemochonk::HostPressureSample ps = pressure_.ReadFresh();
@@ -1072,9 +1183,11 @@ class QsaUnifiedKvController {
       }
       return;
     }
-    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_ &&
-        kv_pool_->CanIdleShrinkTailSegment()) {
-      ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Idle);
+    if (idle_shrink_seconds_ > 0.0 && ElapsedSeconds() - last_high_usage_s_ >= idle_shrink_seconds_) {
+      // Each shrink restarts the idle timer.
+      while (kv_pool_->CanIdleShrinkTailSegment() &&
+             ExecuteShrinkTailSegment(/*allow_spill_cold=*/false, ShrinkReason::Idle) && kv_pool_->IdleShrinkReleasesAll()) {
+      }
     }
   }
 
@@ -1099,13 +1212,7 @@ class QsaUnifiedKvController {
   void DrainSpillCompletions() {
     if (spill_store_ && admission_) {
       auto done = spill_store_->DrainCompleted();
-      if (!done.empty()) {
-        const PoolClock clk = NowClock();
-        for (auto& c : done) {
-          if (c.is_gdp || c.page_id == kInvalidPageId) kv_pool_->CompleteAuxiliarySpill(c.aux_ticket, c.succeeded);
-          else admission_->CompleteSpill(c.page_id, c.succeeded, clk);
-        }
-      }
+      if (!done.empty()) CompleteSpills(*kv_pool_, *admission_, std::move(done), NowClock());
     }
     TryFinalizeRetiringSegment();
   }

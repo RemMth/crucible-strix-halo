@@ -1,5 +1,7 @@
 // Commands are synchronous. One frontend worker owns all request state changes.
 #pragma once
+#include "../gfx1151/limits.h"
+#include "../runtime/kv_pool_release.h"
 #include "serve_protocol.h"
 #include <optional>
 
@@ -19,7 +21,9 @@ struct BatchedServeCommand {
   // stage: the turn's place among the server's waiting long turns, and whether it may start a read.
   size_t position = 0;
   bool read = true;
+  uint32_t target_segments = 0;  // kv_pool_release
   uint64_t job = 0;  // the server's tag of the staging turn (log lines only; 0: an older server)
+  BatchFork fork;    // open only
 };
 
 inline BatchedServeCommand ParseBatchCommand(const std::string& line, int context,
@@ -34,6 +38,7 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
     scanner.Expect(':');
     if (key == "op") command.op = scanner.Str();
     else if (key == "rows") command.rows = scanner.Uint();
+    else if (key == "target_segments") command.target_segments = ParseKvReleaseTarget(scanner.Uint());
     else if (key == "mtp") {
       const auto n = scanner.Uint();
       if (n > 1) throw std::runtime_error("invalid PD reservation mtp");
@@ -71,6 +76,14 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
       command.read = read == 1;
     } else if (key == "job") {
       command.job = scanner.Uint();
+    } else if (key == "fork_from") {
+      command.fork.from = scanner.Uint();
+      if (!command.fork.from) throw std::runtime_error("fork_from must be a positive request ID");
+    } else if (key == "fork_children") {
+      const uint64_t children = scanner.Uint();
+      if (children < 1 || children > uint64_t(kMaxForkChildren))
+        throw std::runtime_error("fork_children must be 1 to 15");
+      command.fork.children = int(children);
     } else if (key == "request_ids") {
       scanner.Expect('[');
       while (!scanner.Peek(']')) {
@@ -85,9 +98,18 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
   scanner.Expect('}');
   scanner.Finish();
   if (command.op == "open") {
+    if (command.fork.from && (command.fork.children || command.fork.from == command.request_id))
+      throw std::runtime_error("fork_from names another request and excludes fork_children");
+    fields.erase("fork_from");
+    fields.erase("fork_children");
     if (fields != std::set<std::string>{"op", "request_id", "request"} || !command.request_id ||
         (!command.request && !command.refusal))
       throw std::runtime_error("open requires a positive request ID and an explicit spec request");
+  } else if (command.op == "append") {
+    // Without a request, the held slot decodes on. With one, the slot goes on with a longer token list.
+    const bool lift = fields == std::set<std::string>{"op", "request_id"};
+    if (!command.request_id || (!lift && fields != std::set<std::string>{"op", "request_id", "request"}))
+      throw std::runtime_error("append requires a positive request_id and takes only a request");
   } else if (command.op == "step" || command.op == "verify_step" || command.op == "prefill_batch") {
     const auto& ids = command.request_ids;
     if (fields != std::set<std::string>{"op", "request_ids"} || ids.empty() ||
@@ -121,10 +143,14 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
   } else if (command.op == "kv_pool_status") {
     // Unified KV pool live telemetry (ready event: "kv_pool":true): no fields, returns kv_pool event + batch_end.
     if (fields != std::set<std::string>{"op"}) throw std::runtime_error("kv_pool_status takes no fields");
+  } else if (command.op == "kv_pool_release") {
+    // #297 (ready event: "kv_pool_release":true): returns a kv_pool_release event + batch_end.
+    if (fields != std::set<std::string>{"op", "target_segments"})
+      throw std::runtime_error("kv_pool_release takes only target_segments");
   } else if (command.op == "close" || command.op == "prefill" || command.op == "spec_step") {
     if (fields != std::set<std::string>{"op", "request_id"} || !command.request_id)
       throw std::runtime_error("close and prefill require a positive request ID");
-  } else throw std::runtime_error("batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, or close");
+  } else throw std::runtime_error("batch op must be open, append, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, kv_pool_status, kv_pool_release, or close");
   return command;
 }
 }  // namespace crucible
